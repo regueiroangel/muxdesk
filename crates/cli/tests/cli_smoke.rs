@@ -98,7 +98,7 @@ fn cli_smoke_bench_sync_and_clip() {
     );
     assert!(stdout_of(&profiles).contains("vaapi_modest"));
 
-    // bench creates/cleans its temporary SQLite directory and succeeds.
+    // bench creates/cleans its temporary cache directory and succeeds.
     let bench = run_cli(&["bench", tmp.path().to_str().unwrap()]);
     assert!(
         bench.status.success(),
@@ -164,6 +164,79 @@ fn cli_smoke_bench_sync_and_clip() {
         })
         .collect();
     assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+}
+
+#[test]
+fn cli_apply_requires_confirmation_without_yes() {
+    let tmp = TempDir::new("apply_confirm");
+    let video = generate_sample_mp4(tmp.path(), "confirm.mp4");
+    let original = fs::read(&video).expect("read source video");
+    let rule = tmp.path().join("rule.toml");
+    fs::write(
+        &rule,
+        "name = \"confirmation test\"\n\n[remap_languages]\nund = \"spa\"\n",
+    )
+    .expect("write rule");
+
+    let help = run_cli(&["apply", "--help"]);
+    assert!(help.status.success(), "apply help failed");
+    let help_out = stdout_of(&help);
+    assert!(
+        help_out.contains("--yes"),
+        "help must document --yes: {help_out}"
+    );
+    assert!(
+        help_out.contains("Elimina permanentemente"),
+        "help must document --no-backup as permanent deletion: {help_out}"
+    );
+
+    let denied = run_cli(&[
+        "apply",
+        tmp.path().to_str().unwrap(),
+        "--rule",
+        rule.to_str().unwrap(),
+        "--no-recursive",
+        "--jobs",
+        "1",
+    ]);
+    assert!(
+        !denied.status.success(),
+        "apply without terminal or --yes must refuse, stdout={}",
+        stdout_of(&denied)
+    );
+    let denied_err = stderr_of(&denied);
+    assert!(
+        denied_err.to_ascii_lowercase().contains("--yes")
+            || denied_err.to_ascii_lowercase().contains("confirm"),
+        "expected clear confirmation error, got: {denied_err}"
+    );
+    assert_eq!(
+        fs::read(&video).expect("read after refusal"),
+        original,
+        "refused apply must not touch the original"
+    );
+
+    let accepted = run_cli(&[
+        "apply",
+        tmp.path().to_str().unwrap(),
+        "--rule",
+        rule.to_str().unwrap(),
+        "--no-recursive",
+        "--jobs",
+        "1",
+        "--yes",
+    ]);
+    assert!(
+        accepted.status.success(),
+        "apply --yes failed: stdout={} stderr={}",
+        stdout_of(&accepted),
+        stderr_of(&accepted)
+    );
+    assert!(stdout_of(&accepted).contains("Resultado: 1 aplicados"));
+    assert!(
+        tmp.path().join("confirm.mp4.bak").is_file(),
+        "default apply should keep .bak backup"
+    );
 }
 
 #[test]

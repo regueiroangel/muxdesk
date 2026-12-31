@@ -62,12 +62,16 @@ pub enum ParserSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrackFlags {
     pub default: bool,
     pub forced: bool,
     pub enabled: bool,
     pub commentary: bool,
     pub hearing_impaired: bool,
+    pub visual_impaired: bool,
+    pub original: bool,
+    pub dub: bool,
 }
 
 impl Default for TrackFlags {
@@ -78,6 +82,29 @@ impl Default for TrackFlags {
             enabled: true,
             commentary: false,
             hearing_impaired: false,
+            visual_impaired: false,
+            original: false,
+            dub: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromaFormat {
+    Monochrome,
+    Yuv420,
+    Yuv422,
+    Yuv444,
+}
+
+impl ChromaFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Monochrome => "4:0:0",
+            Self::Yuv420 => "4:2:0",
+            Self::Yuv422 => "4:2:2",
+            Self::Yuv444 => "4:4:4",
         }
     }
 }
@@ -96,6 +123,8 @@ pub struct VideoTrack {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub bit_depth: Option<u8>,
+    #[serde(default)]
+    pub chroma: Option<ChromaFormat>,
     pub hdr: bool,
     pub fps: Option<f32>,
     /// ISO 639-2 lowercase language code (e.g. `jpn`, `spa`, `glg`, `und`).
@@ -208,6 +237,10 @@ pub struct MediaFile {
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub external_subtitles: Vec<ExternalSubtitle>,
+    #[serde(default)]
+    pub chapter_count: Option<u32>,
+    #[serde(default)]
+    pub attachment_count: Option<u32>,
     pub parser_source: ParserSource,
     pub parse_warning: Option<String>,
 }
@@ -260,6 +293,45 @@ impl MediaFile {
         } else {
             parts.join(", ")
         }
+    }
+}
+
+/// Spanish display name for a language code; unknown codes are shown as they are.
+pub fn language_name(code: &str) -> String {
+    match normalize_language(code).as_str() {
+        "und" => "Sin idioma".to_string(),
+        "spa" => "Español".to_string(),
+        "eng" => "Inglés".to_string(),
+        "jpn" => "Japonés".to_string(),
+        "glg" => "Gallego".to_string(),
+        "rus" => "Ruso".to_string(),
+        "fra" => "Francés".to_string(),
+        "deu" => "Alemán".to_string(),
+        "ita" => "Italiano".to_string(),
+        "por" => "Portugués".to_string(),
+        "cat" => "Catalán".to_string(),
+        "eus" => "Euskera".to_string(),
+        "kor" => "Coreano".to_string(),
+        "zho" => "Chino".to_string(),
+        "ara" => "Árabe".to_string(),
+        "nld" => "Neerlandés".to_string(),
+        "pol" => "Polaco".to_string(),
+        "dan" => "Danés".to_string(),
+        "swe" => "Sueco".to_string(),
+        "nor" => "Noruego".to_string(),
+        "fin" => "Finés".to_string(),
+        "tur" => "Turco".to_string(),
+        "hin" => "Hindi".to_string(),
+        "ces" => "Checo".to_string(),
+        "ell" => "Griego".to_string(),
+        "ron" => "Rumano".to_string(),
+        "hun" => "Húngaro".to_string(),
+        "ukr" => "Ucraniano".to_string(),
+        "heb" => "Hebreo".to_string(),
+        "tha" => "Tailandés".to_string(),
+        "vie" => "Vietnamita".to_string(),
+        "ind" => "Indonesio".to_string(),
+        other => other.to_ascii_uppercase(),
     }
 }
 

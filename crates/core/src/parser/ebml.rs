@@ -1,9 +1,10 @@
 use crate::model::{
-    Attachment, AudioTrack, ContainerKind, MediaFile, ParserSource, SubtitleTrack, TrackFlags,
-    VideoTrack, is_bitmap_subtitle_codec, normalize_language,
+    Attachment, AudioTrack, ChromaFormat, ContainerKind, MediaFile, ParserSource, SubtitleTrack,
+    TrackFlags, VideoTrack, is_bitmap_subtitle_codec, normalize_language,
 };
+use crate::parser::reader::BufferedSeekReader;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 // EBML / Matroska Element IDs
@@ -26,6 +27,8 @@ const ID_FLAG_ENABLED: u32 = 0xB9;
 const ID_FLAG_DEFAULT: u32 = 0x88;
 const ID_FLAG_FORCED: u32 = 0x55AA;
 const ID_FLAG_HEARING_IMPAIRED: u32 = 0x55AB;
+const ID_FLAG_VISUAL_IMPAIRED: u32 = 0x55AC;
+const ID_FLAG_ORIGINAL: u32 = 0x55AE;
 const ID_FLAG_COMMENTARY: u32 = 0x55AF;
 const ID_DEFAULT_DURATION: u32 = 0x23E383;
 const ID_NAME: u32 = 0x536E;
@@ -38,6 +41,8 @@ const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
 const ID_COLOUR: u32 = 0x55B0;
 const ID_BITS_PER_CHANNEL: u32 = 0x55B2;
+const ID_CHROMA_SUBSAMPLING_HORZ: u32 = 0x55B3;
+const ID_CHROMA_SUBSAMPLING_VERT: u32 = 0x55B4;
 const ID_TRANSFER_CHARACTERISTICS: u32 = 0x55BA;
 const ID_PRIMARIES: u32 = 0x55BB;
 const ID_AUDIO: u32 = 0xE1;
@@ -49,7 +54,15 @@ const ID_ATTACHED_FILE: u32 = 0x61A7;
 const ID_FILE_NAME: u32 = 0x466E;
 const ID_FILE_MIME_TYPE: u32 = 0x4660;
 const ID_FILE_DATA: u32 = 0x465C;
+const ID_CHAPTERS: u32 = 0x1043A770;
+const ID_EDITION_ENTRY: u32 = 0x45B9;
+const ID_CHAPTER_ATOM: u32 = 0xB6;
 const ID_CLUSTER: u32 = 0x1F43B675;
+const ID_SIMPLE_BLOCK: u32 = 0xA3;
+const ID_BLOCK_GROUP: u32 = 0xA0;
+const ID_BLOCK: u32 = 0xA1;
+const VP9_CLUSTER_SCAN_LIMIT: u64 = 256 * 1024;
+const VP9_BLOCK_READ_LIMIT: u64 = 4096;
 
 const MAX_SEEK_ENTRIES: u32 = 64;
 const MAX_SEEK_CHILDREN: u32 = 16;
@@ -60,6 +73,7 @@ struct SeekTargets {
     info_pos: Option<u64>,
     tracks_pos: Option<u64>,
     attachments_pos: Option<u64>,
+    chapters_pos: Option<u64>,
 }
 
 #[derive(Default)]
@@ -73,7 +87,7 @@ struct ParsedInfo {
 /// Reads only EBML Header, SeekHead, Info, Tracks, and Attachments—skipping Clusters via Seek.
 pub fn parse_ebml(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<MediaFile, String> {
     let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
-    let mut reader = BufReader::with_capacity(32 * 1024, file);
+    let mut reader = BufferedSeekReader::new(file);
 
     let (first_id, first_size) =
         read_element_header(&mut reader).map_err(|e| format!("not a valid EBML file: {e}"))?;
@@ -130,8 +144,11 @@ pub fn parse_ebml(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<Media
     let mut audio_tracks = Vec::new();
     let mut subtitle_tracks = Vec::new();
     let mut attachments = Vec::new();
+    let mut chapter_count = 0u32;
     let mut parsed_tracks = false;
     let mut parsed_attachments = false;
+    let mut parsed_chapters = false;
+    let mut first_cluster: Option<(u64, u64)> = None;
 
     // Sequential scan of top-level Segment elements until Cluster or all metadata read.
     let mut elements_scanned = 0u32;
@@ -177,8 +194,17 @@ pub fn parse_ebml(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<Media
                     seek_to(&mut reader, end)?;
                 }
             }
+            ID_CHAPTERS => {
+                if let Some(end) = elem_end {
+                    chapter_count = parse_chapters(&mut reader, end)?;
+                    parsed_chapters = true;
+                    seek_to(&mut reader, end)?;
+                }
+            }
             ID_CLUSTER => {
                 // Stop scanning sequentially as soon as media clusters begin!
+                let end = elem_end.unwrap_or_else(|| seg_end.min(size_bytes));
+                first_cluster = Some((payload_pos, end));
                 break;
             }
             _ => {
@@ -239,6 +265,41 @@ pub fn parse_ebml(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<Media
         }
     }
 
+    if !parsed_chapters && let Some(rel) = seek_targets.chapters_pos {
+        let abs = seg_data_start.saturating_add(rel);
+        if abs < seg_end
+            && abs < size_bytes
+            && reader.seek(SeekFrom::Start(abs)).is_ok()
+            && let Ok((ID_CHAPTERS, Some(sz))) = read_element_header(&mut reader)
+        {
+            let payload_pos = stream_pos(&mut reader)?;
+            let end = payload_pos.saturating_add(sz).min(seg_end).min(size_bytes);
+            chapter_count = parse_chapters(&mut reader, end)?;
+        }
+    }
+    let _ = parsed_chapters;
+
+    if let Some((cluster_start, cluster_end)) = first_cluster {
+        for track in &mut video_tracks {
+            if track.codec == "vp9"
+                && (track.bit_depth.is_none() || track.chroma.is_none())
+                && let Some(params) = read_vp9_from_cluster(
+                    &mut reader,
+                    cluster_start,
+                    cluster_end,
+                    track.track_number,
+                )
+            {
+                if track.bit_depth.is_none() {
+                    track.bit_depth = params.bit_depth;
+                }
+                if track.chroma.is_none() {
+                    track.chroma = params.chroma;
+                }
+            }
+        }
+    }
+
     let (duration_ms, title) = if let Some(i) = info {
         let scale = i.timestamp_scale.unwrap_or(1_000_000) as f64;
         let dur = i
@@ -253,6 +314,7 @@ pub fn parse_ebml(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<Media
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let attachment_count = attachments.len() as u32;
 
     Ok(MediaFile {
         path: path.to_path_buf(),
@@ -267,6 +329,8 @@ pub fn parse_ebml(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<Media
         subtitle_tracks,
         attachments,
         external_subtitles: Vec::new(),
+        chapter_count: Some(chapter_count),
+        attachment_count: Some(attachment_count),
         parser_source: ParserSource::NativeEbml,
         parse_warning: None,
     })
@@ -318,6 +382,7 @@ fn parse_seek_head<R: Read + Seek>(
                     ID_INFO => targets.info_pos = Some(pos),
                     ID_TRACKS => targets.tracks_pos = Some(pos),
                     ID_ATTACHMENTS => targets.attachments_pos = Some(pos),
+                    ID_CHAPTERS => targets.chapters_pos = Some(pos),
                     _ => {}
                 }
             }
@@ -400,10 +465,7 @@ fn parse_track_entry<R: Read + Seek>(
     let mut language_bcp47: Option<String> = None;
     let mut flags = TrackFlags {
         default: true,
-        forced: false,
-        enabled: true,
-        commentary: false,
-        hearing_impaired: false,
+        ..Default::default()
     };
     let mut default_duration: Option<u64> = None;
 
@@ -411,6 +473,9 @@ fn parse_track_entry<R: Read + Seek>(
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
     let mut bit_depth: Option<u8> = None;
+    let mut chroma: Option<ChromaFormat> = None;
+    let mut chroma_horz: Option<u8> = None;
+    let mut chroma_vert: Option<u8> = None;
     let mut hdr = false;
 
     // Audio fields
@@ -432,6 +497,8 @@ fn parse_track_entry<R: Read + Seek>(
             ID_FLAG_DEFAULT => flags.default = read_uint(reader, len)? != 0,
             ID_FLAG_FORCED => flags.forced = read_uint(reader, len)? != 0,
             ID_FLAG_HEARING_IMPAIRED => flags.hearing_impaired = read_uint(reader, len)? != 0,
+            ID_FLAG_VISUAL_IMPAIRED => flags.visual_impaired = read_uint(reader, len)? != 0,
+            ID_FLAG_ORIGINAL => flags.original = read_uint(reader, len)? != 0,
             ID_FLAG_COMMENTARY => flags.commentary = read_uint(reader, len)? != 0,
             ID_DEFAULT_DURATION => default_duration = Some(read_uint(reader, len)?),
             ID_NAME => {
@@ -480,6 +547,18 @@ fn parse_track_entry<R: Read + Seek>(
                                             bit_depth = Some(v);
                                         }
                                     }
+                                    ID_CHROMA_SUBSAMPLING_HORZ => {
+                                        let v = read_uint(reader, clen)? as u8;
+                                        if v > 0 {
+                                            chroma_horz = Some(v);
+                                        }
+                                    }
+                                    ID_CHROMA_SUBSAMPLING_VERT => {
+                                        let v = read_uint(reader, clen)? as u8;
+                                        if v > 0 {
+                                            chroma_vert = Some(v);
+                                        }
+                                    }
                                     ID_TRANSFER_CHARACTERISTICS => {
                                         let tc = read_uint(reader, clen)?;
                                         // SMPTE ST 2084 (PQ / HDR10) = 16, ARIB STD-B67 (HLG) = 18
@@ -488,13 +567,7 @@ fn parse_track_entry<R: Read + Seek>(
                                         }
                                     }
                                     ID_PRIMARIES => {
-                                        let pr = read_uint(reader, clen)?;
-                                        if pr == 9 {
-                                            // BT.2020 often pairs with HDR/10-bit
-                                            if bit_depth.is_none() {
-                                                bit_depth = Some(10);
-                                            }
-                                        }
+                                        let _ = read_uint(reader, clen)?;
                                     }
                                     _ => {}
                                 }
@@ -535,10 +608,29 @@ fn parse_track_entry<R: Read + Seek>(
     let normalized_lang = normalize_language(raw_lang);
     let codec = normalize_matroska_codec(&codec_raw);
 
+    if chroma.is_none()
+        && let (Some(h), Some(v)) = (chroma_horz, chroma_vert)
+    {
+        chroma = match (h > 1, v > 1) {
+            (true, true) => Some(ChromaFormat::Yuv420),
+            (true, false) => Some(ChromaFormat::Yuv422),
+            (false, false) => Some(ChromaFormat::Yuv444),
+            (false, true) => None,
+        };
+    }
+
     match track_type {
         1 => {
+            let codec_params = detect_video_params_from_codec_private(&codec, &codec_private);
             if bit_depth.is_none() {
-                bit_depth = detect_bit_depth_from_codec_private(&codec, &codec_private);
+                bit_depth = codec_params.bit_depth;
+            }
+            if chroma.is_none() {
+                chroma = codec_params.chroma;
+            }
+            if matches!(codec.as_str(), "vp8" | "mpeg4") {
+                bit_depth = Some(8);
+                chroma = Some(ChromaFormat::Yuv420);
             }
             let fps = default_duration.and_then(|ns| {
                 if ns > 0 {
@@ -557,6 +649,7 @@ fn parse_track_entry<R: Read + Seek>(
                 width,
                 height,
                 bit_depth,
+                chroma,
                 hdr,
                 fps,
                 language: normalized_lang,
@@ -599,6 +692,57 @@ fn parse_track_entry<R: Read + Seek>(
     }
 
     Ok(())
+}
+
+fn parse_chapters<R: Read + Seek>(reader: &mut R, end: u64) -> Result<u32, String> {
+    let start = stream_pos(reader)?;
+    parse_chapter_container(reader, start, end, 0)
+}
+
+fn parse_chapter_container<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    depth: u32,
+) -> Result<u32, String> {
+    if depth > 8 {
+        return Ok(0);
+    }
+    let mut count = 0u32;
+    let mut pos = start;
+    while pos.saturating_add(2) <= end && count < 100_000 {
+        seek_to(reader, pos)?;
+        let Ok((id, Some(sz))) = read_element_header(reader) else {
+            break;
+        };
+        let payload = stream_pos(reader)?;
+        let child_end = payload.saturating_add(sz).min(end);
+        match id {
+            ID_CHAPTER_ATOM => {
+                count = count.saturating_add(1);
+                count = count.saturating_add(parse_chapter_container(
+                    reader,
+                    payload,
+                    child_end,
+                    depth + 1,
+                )?);
+            }
+            ID_EDITION_ENTRY => {
+                count = count.saturating_add(parse_chapter_container(
+                    reader,
+                    payload,
+                    child_end,
+                    depth + 1,
+                )?);
+            }
+            _ => {}
+        }
+        if child_end <= pos {
+            break;
+        }
+        pos = child_end;
+    }
+    Ok(count)
 }
 
 fn parse_attachments<R: Read + Seek>(
@@ -646,86 +790,475 @@ fn parse_attachments<R: Read + Seek>(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VideoCodecParams {
+    pub bit_depth: Option<u8>,
+    pub chroma: Option<ChromaFormat>,
+}
+
 pub fn detect_bit_depth_from_codec_private(codec: &str, data: &[u8]) -> Option<u8> {
+    detect_video_params_from_codec_private(codec, data).bit_depth
+}
+
+pub fn detect_video_params_from_codec_private(codec: &str, data: &[u8]) -> VideoCodecParams {
     match codec {
-        "hevc" => {
-            // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord (`hvcC`)
-            // Minimum length 23 bytes; byte 1 low 5 bits = general_profile_idc (2 = Main 10),
-            // byte 17 low 3 bits = bitDepthLumaMinus8.
-            if data.len() >= 18 && data[0] == 1 {
-                let bit_depth_luma = (data[17] & 0x07) + 8;
-                if (8..=16).contains(&bit_depth_luma) {
-                    return Some(bit_depth_luma);
-                }
-                let profile_idc = data[1] & 0x1F;
-                if profile_idc == 2 {
-                    return Some(10);
+        "hevc" => parse_hvc_c(data),
+        "h264" => parse_avc_c(data),
+        "av1" => parse_av1_c(data),
+        "vp9" => parse_vp9_codec_private(data),
+        _ => VideoCodecParams::default(),
+    }
+}
+
+fn chroma_from_idc(idc: u8) -> Option<ChromaFormat> {
+    match idc {
+        0 => Some(ChromaFormat::Monochrome),
+        1 => Some(ChromaFormat::Yuv420),
+        2 => Some(ChromaFormat::Yuv422),
+        3 => Some(ChromaFormat::Yuv444),
+        _ => None,
+    }
+}
+
+fn parse_hvc_c(data: &[u8]) -> VideoCodecParams {
+    // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord (`hvcC`):
+    // byte 15 = parallelismType (low 2 bits), byte 16 = chromaFormat (low 2 bits),
+    // byte 17 = bitDepthLumaMinus8 (low 3 bits), byte 18 = bitDepthChromaMinus8.
+    if data.len() < 19 || data[0] != 1 {
+        return VideoCodecParams::default();
+    }
+    let bit_depth = (data[17] & 0x07) + 8;
+    let chroma = chroma_from_idc(data[16] & 0x03);
+    VideoCodecParams {
+        bit_depth: (8..=16).contains(&bit_depth).then_some(bit_depth),
+        chroma,
+    }
+}
+
+fn parse_av1_c(data: &[u8]) -> VideoCodecParams {
+    // AV1CodecConfigurationRecord (`av1C`)
+    if data.len() < 4 || (data[0] & 0x80) == 0 || (data[0] & 0x7F) != 1 {
+        return VideoCodecParams::default();
+    }
+    let high_bitdepth = (data[2] & 0x40) != 0;
+    let twelve_bit = (data[2] & 0x20) != 0;
+    let monochrome = (data[2] & 0x10) != 0;
+    let subsampling_x = (data[2] & 0x08) != 0;
+    let subsampling_y = (data[2] & 0x04) != 0;
+
+    let bit_depth = if high_bitdepth {
+        Some(if twelve_bit { 12 } else { 10 })
+    } else if twelve_bit {
+        None
+    } else {
+        Some(8)
+    };
+    let chroma = if monochrome {
+        Some(ChromaFormat::Monochrome)
+    } else {
+        match (subsampling_x, subsampling_y) {
+            (true, true) => Some(ChromaFormat::Yuv420),
+            (true, false) => Some(ChromaFormat::Yuv422),
+            (false, false) => Some(ChromaFormat::Yuv444),
+            (false, true) => None,
+        }
+    };
+    VideoCodecParams { bit_depth, chroma }
+}
+
+fn parse_avc_c(data: &[u8]) -> VideoCodecParams {
+    // AVCDecoderConfigurationRecord (`avcC`)
+    if data.len() < 7 || data[0] != 1 {
+        return VideoCodecParams::default();
+    }
+    let profile_idc = data[1];
+    let num_sps = usize::from(data[5] & 0x1F);
+    let mut pos = 6usize;
+    let mut first_sps: Option<&[u8]> = None;
+    for i in 0..num_sps {
+        if pos + 2 > data.len() {
+            break;
+        }
+        let len = usize::from(u16::from_be_bytes([data[pos], data[pos + 1]]));
+        pos += 2;
+        if len == 0 || pos + len > data.len() {
+            break;
+        }
+        if i == 0 {
+            first_sps = Some(&data[pos..pos + len]);
+        }
+        pos += len;
+    }
+
+    if pos < data.len() {
+        let num_pps = usize::from(data[pos]);
+        pos += 1;
+        for _ in 0..num_pps {
+            if pos + 2 > data.len() {
+                break;
+            }
+            let len = usize::from(u16::from_be_bytes([data[pos], data[pos + 1]]));
+            pos += 2;
+            if len == 0 || pos + len > data.len() {
+                break;
+            }
+            pos += len;
+        }
+    }
+
+    let high_profile = matches!(
+        profile_idc,
+        44 | 83 | 86 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 244
+    );
+    if high_profile && pos + 4 <= data.len() {
+        // High-profile extension: reserved(6)|chroma_format(2), reserved(5)|bit_depth_luma_minus8(3),
+        // reserved(5)|bit_depth_chroma_minus8(3), numOfSequenceParameterSetExt.
+        let chroma_idc = data[pos] & 0x03;
+        let luma_minus8 = data[pos + 1] & 0x07;
+        let chroma_minus8 = data[pos + 2] & 0x07;
+        let depth = luma_minus8 + 8;
+        if luma_minus8 <= 6 && chroma_minus8 <= 6 && (8..=16).contains(&depth) {
+            return VideoCodecParams {
+                bit_depth: Some(depth),
+                chroma: chroma_from_idc(chroma_idc),
+            };
+        }
+    }
+
+    first_sps.and_then(parse_h264_sps).unwrap_or_default()
+}
+
+fn parse_h264_sps(sps_nal: &[u8]) -> Option<VideoCodecParams> {
+    if sps_nal.is_empty() {
+        return None;
+    }
+    let rbsp_payload = if sps_nal[0] & 0x1F == 7 {
+        &sps_nal[1..]
+    } else {
+        sps_nal
+    };
+    let rbsp = unescape_rbsp(rbsp_payload);
+    let mut bits = BitReader::new(&rbsp);
+    let profile_idc = bits.read_bits(8)? as u8;
+    let _constraint_flags = bits.read_bits(8)?;
+    let _level_idc = bits.read_bits(8)?;
+    let _sps_id = bits.read_ue()?;
+
+    let high_profile = matches!(
+        profile_idc,
+        44 | 83 | 86 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 244
+    );
+    if !high_profile {
+        return Some(VideoCodecParams {
+            bit_depth: Some(8),
+            chroma: Some(ChromaFormat::Yuv420),
+        });
+    }
+    let chroma_idc = u8::try_from(bits.read_ue()?).ok()?;
+    if chroma_idc > 3 {
+        return None;
+    }
+    if chroma_idc == 3 {
+        let _separate_colour_plane = bits.read_bit()?;
+    }
+    let luma_minus8 = bits.read_ue()?;
+    let chroma_minus8 = bits.read_ue()?;
+    let depth = u8::try_from(luma_minus8.checked_add(8)?).ok()?;
+    if luma_minus8 > 6 || chroma_minus8 > 6 || !(8..=16).contains(&depth) {
+        return None;
+    }
+    Some(VideoCodecParams {
+        bit_depth: Some(depth),
+        chroma: chroma_from_idc(chroma_idc),
+    })
+}
+
+fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut zeros = 0usize;
+    for &b in data {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out.push(b);
+        if b == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        let byte = *self.data.get(self.bit_pos / 8)?;
+        let bit = (byte >> (7 - (self.bit_pos % 8))) & 1;
+        self.bit_pos += 1;
+        Some(u32::from(bit))
+    }
+
+    fn read_bits(&mut self, n: u8) -> Option<u32> {
+        let mut val = 0u32;
+        for _ in 0..n {
+            val = (val << 1) | self.read_bit()?;
+        }
+        Some(val)
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut zeros = 0u32;
+        while self.read_bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        let mut val = 1u64;
+        for _ in 0..zeros {
+            val = (val << 1) | u64::from(self.read_bit()?);
+        }
+        u32::try_from(val - 1).ok()
+    }
+}
+
+fn parse_vp9_codec_private(data: &[u8]) -> VideoCodecParams {
+    // MP4 `vpcC` FullBox payload:
+    // [version_flags(4)][profile][level][bit_depth(4)|chroma_subsampling(3)|full_range(1)]...
+    if data.len() >= 7 && data[0] <= 1 && data[1] == 0 && data[2] == 0 && data[3] == 0 {
+        let depth = data[6] >> 4;
+        let subsampling = (data[6] >> 1) & 0x07;
+        let chroma = match subsampling {
+            1 | 2 => Some(ChromaFormat::Yuv420),
+            3 => Some(ChromaFormat::Yuv422),
+            4 => Some(ChromaFormat::Yuv444),
+            _ => None,
+        };
+        return VideoCodecParams {
+            bit_depth: (8..=12).contains(&depth).then_some(depth),
+            chroma,
+        };
+    }
+    // Matroska VP9 CodecPrivate: sequence of TLV features. Feature 3 = bit depth,
+    // feature 4 = chroma subsampling (1=4:2:0, 2=4:2:2, 3=4:4:4).
+    let mut params = VideoCodecParams::default();
+    let mut pos = 0usize;
+    while pos + 2 <= data.len() {
+        let feature_id = data[pos];
+        let feature_len = usize::from(data[pos + 1]);
+        pos += 2;
+        if feature_len == 0 || pos + feature_len > data.len() {
+            break;
+        }
+        match feature_id {
+            3 => {
+                let depth = data[pos];
+                if (8..=12).contains(&depth) {
+                    params.bit_depth = Some(depth);
                 }
             }
-            None
-        }
-        "h264" => {
-            // AVCDecoderConfigurationRecord (`avcC`)
-            if data.len() >= 4 && data[0] == 1 {
-                return match data[1] {
-                    110 => Some(10), // High 10
-                    122 | 244 if data.len() >= 8 => Some(10),
-                    66 | 77 | 88 | 100 => Some(8),
+            4 => {
+                params.chroma = match data[pos] {
+                    1 => Some(ChromaFormat::Yuv420),
+                    2 => Some(ChromaFormat::Yuv422),
+                    3 => Some(ChromaFormat::Yuv444),
                     _ => None,
                 };
             }
-            None
+            _ => {}
         }
-        "av1" => {
-            // AV1CodecConfigurationRecord (`av1C`)
-            if data.len() >= 4 && (data[0] & 0x80) != 0 {
-                let high_bitdepth = (data[2] & 0x40) != 0;
-                let twelve_bit = (data[2] & 0x20) != 0;
-                return Some(if high_bitdepth && twelve_bit {
-                    12
-                } else if high_bitdepth {
-                    10
-                } else {
-                    8
-                });
-            }
-            None
-        }
-        "vp9" => {
-            // MP4 `vpcC` FullBox payload: [version_flags(4)][profile][level]
-            // [bit_depth << 4 | chroma_subsampling]...
-            if data.len() >= 7 && data[0] <= 1 && data[1] == 0 && data[2] == 0 && data[3] == 0 {
-                let depth = data[6] >> 4;
-                if (8..=12).contains(&depth) {
-                    return Some(depth);
-                }
-            }
-            // Matroska VP9 CodecPrivate: sequence of TLV features
-            // (feature_id: 1 byte, feature_len: 1 byte, data). Feature ID 3 = bit depth.
-            let mut pos = 0usize;
-            while pos + 2 <= data.len() {
-                let feature_id = data[pos];
-                let feature_len = usize::from(data[pos + 1]);
-                pos += 2;
-                if feature_len == 0 || pos + feature_len > data.len() {
-                    break;
-                }
-                if feature_id == 3 {
-                    let depth = data[pos];
-                    if (8..=12).contains(&depth) {
-                        return Some(depth);
-                    }
-                }
-                pos += feature_len;
-            }
-            // Tolerate compact [id=3, depth] form occasionally seen in the wild.
-            if data.len() == 2 && data[0] == 3 && (8..=12).contains(&data[1]) {
-                return Some(data[1]);
-            }
-            None
-        }
-        _ => None,
+        pos += feature_len;
     }
+    if data.len() == 2 && data[0] == 3 && (8..=12).contains(&data[1]) {
+        params.bit_depth = Some(data[1]);
+    }
+    params
+}
+
+fn read_vp9_from_cluster<R: Read + Seek>(
+    reader: &mut R,
+    cluster_start: u64,
+    cluster_end: u64,
+    track_number: u32,
+) -> Option<VideoCodecParams> {
+    let scan_limit = cluster_end.min(cluster_start.saturating_add(VP9_CLUSTER_SCAN_LIMIT));
+    let mut pos = cluster_start;
+    for _ in 0..512 {
+        if pos.saturating_add(2) > scan_limit {
+            break;
+        }
+        seek_to(reader, pos).ok()?;
+        let Ok((id, Some(sz))) = read_element_header(reader) else {
+            break;
+        };
+        let payload = stream_pos(reader).ok()?;
+        let child_end = payload.saturating_add(sz).min(cluster_end);
+        match id {
+            ID_SIMPLE_BLOCK => {
+                if let Some(params) = read_vp9_block(reader, payload, child_end, track_number) {
+                    return Some(params);
+                }
+            }
+            ID_BLOCK_GROUP => {
+                if let Some(params) =
+                    scan_block_group_for_vp9(reader, payload, child_end, track_number)
+                {
+                    return Some(params);
+                }
+            }
+            _ => {}
+        }
+        if child_end <= pos {
+            break;
+        }
+        pos = child_end;
+    }
+    None
+}
+
+fn scan_block_group_for_vp9<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    track_number: u32,
+) -> Option<VideoCodecParams> {
+    let mut pos = start;
+    for _ in 0..64 {
+        if pos.saturating_add(2) > end {
+            break;
+        }
+        seek_to(reader, pos).ok()?;
+        let Ok((id, Some(sz))) = read_element_header(reader) else {
+            break;
+        };
+        let payload = stream_pos(reader).ok()?;
+        let child_end = payload.saturating_add(sz).min(end);
+        if id == ID_BLOCK
+            && let Some(params) = read_vp9_block(reader, payload, child_end, track_number)
+        {
+            return Some(params);
+        }
+        if child_end <= pos {
+            break;
+        }
+        pos = child_end;
+    }
+    None
+}
+
+fn read_vp9_block<R: Read + Seek>(
+    reader: &mut R,
+    payload: u64,
+    end: u64,
+    expected_track: u32,
+) -> Option<VideoCodecParams> {
+    let available = end.saturating_sub(payload);
+    if available < 4 {
+        return None;
+    }
+    let len = available.min(VP9_BLOCK_READ_LIMIT) as usize;
+    seek_to(reader, payload).ok()?;
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).ok()?;
+
+    let mut pos = 0usize;
+    let track = read_ebml_vint_value(&buf, &mut pos)?;
+    if track != u64::from(expected_track) || pos + 3 > buf.len() {
+        return None;
+    }
+    let flags = buf[pos + 2];
+    pos += 3;
+    if (flags & 0x06) != 0 {
+        return None; // laced block; not needed for the first VP9 keyframe
+    }
+    parse_vp9_uncompressed_header(&buf[pos..])
+}
+
+fn read_ebml_vint_value(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let first = *buf.get(*pos)?;
+    if first == 0 {
+        return None;
+    }
+    let width = first.leading_zeros() as usize + 1;
+    if width > 8 || *pos + width > buf.len() {
+        return None;
+    }
+    let mut value = if width == 8 {
+        0u64
+    } else {
+        u64::from(first) & ((1u64 << (8 - width)) - 1)
+    };
+    for i in 1..width {
+        value = (value << 8) | u64::from(buf[*pos + i]);
+    }
+    *pos += width;
+    Some(value)
+}
+
+fn parse_vp9_uncompressed_header(frame: &[u8]) -> Option<VideoCodecParams> {
+    let mut bits = BitReader::new(frame);
+    if bits.read_bits(2)? != 2 {
+        return None;
+    }
+    let profile_low = bits.read_bit()?;
+    let profile_high = bits.read_bit()?;
+    let profile = (profile_high << 1) | profile_low;
+    if profile == 3 {
+        let _reserved = bits.read_bit()?;
+    }
+    let show_existing_frame = bits.read_bit()?;
+    if show_existing_frame != 0 {
+        return None;
+    }
+    let frame_type = bits.read_bit()?;
+    let _show_frame = bits.read_bit()?;
+    let _error_resilient = bits.read_bit()?;
+    if frame_type != 0 {
+        return None; // first frame of a stream should be a keyframe
+    }
+    if bits.read_bits(24)? != 0x49_83_42 {
+        return None; // VP9 frame_sync_code
+    }
+    let bit_depth = if profile >= 2 {
+        if bits.read_bit()? == 1 { 12 } else { 10 }
+    } else {
+        8
+    };
+    let color_space = bits.read_bits(3)?;
+    let chroma = if color_space == 7 {
+        Some(ChromaFormat::Yuv444)
+    } else if profile == 1 || profile == 3 {
+        let _reserved = bits.read_bit()?;
+        let _color_range = bits.read_bit()?;
+        let subsampling_x = bits.read_bit()? != 0;
+        let subsampling_y = bits.read_bit()? != 0;
+        if subsampling_x && subsampling_y {
+            let _reserved = bits.read_bit()?;
+        }
+        match (subsampling_x, subsampling_y) {
+            (true, true) => Some(ChromaFormat::Yuv420),
+            (true, false) => Some(ChromaFormat::Yuv422),
+            (false, false) => Some(ChromaFormat::Yuv444),
+            (false, true) => None,
+        }
+    } else {
+        let _color_range = bits.read_bit()?;
+        Some(ChromaFormat::Yuv420)
+    };
+    Some(VideoCodecParams {
+        bit_depth: Some(bit_depth),
+        chroma,
+    })
 }
 
 fn normalize_matroska_codec(raw: &str) -> String {
@@ -926,4 +1459,66 @@ fn decode_trimmed_string(bytes: &[u8]) -> String {
         .map(|idx| &bytes[..idx])
         .unwrap_or(bytes);
     String::from_utf8_lossy(trimmed).trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_avcc_high_profile_extension_bit_depth_and_chroma() {
+        // version=1, profile=High 4:4:4 Predictive (244), num_sps=0, num_pps=0,
+        // chroma_format=3 (4:4:4), luma_depth_minus8=0, chroma_depth_minus8=0.
+        let data = [1u8, 244, 0, 0, 0xff, 0, 0, 0xff, 0xf8, 0xf8, 0];
+        let params = detect_video_params_from_codec_private("h264", &data);
+        assert_eq!(params.bit_depth, Some(8));
+        assert_eq!(params.chroma, Some(ChromaFormat::Yuv444));
+    }
+
+    #[test]
+    fn parses_avcc_sps_when_high_profile_extension_is_missing() {
+        let sps = [
+            0x67u8, 0xf4, 0x00, 0x0a, 0x91, 0x96, 0x84, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00,
+            0x04, 0x00, 0x00, 0x03, 0x00, 0x50, 0x3c, 0x48, 0x9a, 0x80,
+        ];
+        let pps = [0x68u8, 0xce, 0x0f, 0x19, 0x20];
+        let mut data = vec![1u8, 244, 0, 0, 0xff, 0xe1];
+        data.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        data.extend_from_slice(&sps);
+        data.push(1);
+        data.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        data.extend_from_slice(&pps);
+        let params = detect_video_params_from_codec_private("h264", &data);
+        assert_eq!(params.bit_depth, Some(8));
+        assert_eq!(params.chroma, Some(ChromaFormat::Yuv444));
+    }
+
+    #[test]
+    fn parses_hvcc_luma_depth_and_chroma_format() {
+        // Real hvcC payload produced by libx265 for yuv420p10le MKV/MP4.
+        let data = [
+            0x01u8, 0x02, 0x20, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0xf0,
+            0x00, 0xfc, 0xfd, 0xfa, 0xfa, 0x00, 0x00, 0x0f, 0x04,
+        ];
+        let params = detect_video_params_from_codec_private("hevc", &data);
+        assert_eq!(params.bit_depth, Some(10));
+        assert_eq!(params.chroma, Some(ChromaFormat::Yuv420));
+    }
+
+    #[test]
+    fn parses_av1c_depth_and_chroma() {
+        let ten_bit_444 = [0x81u8, 0x00, 0x40, 0x00];
+        let params = detect_video_params_from_codec_private("av1", &ten_bit_444);
+        assert_eq!(params.bit_depth, Some(10));
+        assert_eq!(params.chroma, Some(ChromaFormat::Yuv444));
+
+        let eight_bit_420 = [0x81u8, 0x00, 0x0c, 0x00]; // subx+suby
+        let params = detect_video_params_from_codec_private("av1", &eight_bit_420);
+        assert_eq!(params.bit_depth, Some(8));
+        assert_eq!(params.chroma, Some(ChromaFormat::Yuv420));
+
+        let mono = [0x81u8, 0x00, 0x10, 0x00];
+        let params = detect_video_params_from_codec_private("av1", &mono);
+        assert_eq!(params.chroma, Some(ChromaFormat::Monochrome));
+    }
 }

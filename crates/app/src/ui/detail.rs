@@ -1,327 +1,310 @@
 use crate::state::AppState;
-use crate::ui::{
-    BG_CARD, BORDER_SUBTLE, COLOR_INFO, COLOR_OK, COLOR_WARN, TEXT_MUTED, status_color, status_pill,
+use crate::ui::{TrackIcon, track_icon, verdict_color, video_summary, well_frame};
+use eframe::egui::{self, RichText};
+use muxdesk_core::{
+    CompatStatus, DirectPlayReport, MediaFile, format_bytes, format_channels, format_duration,
+    language_name,
 };
-use eframe::egui::{self, RichText, Stroke};
-use muxdesk_core::{format_bytes, format_channels, format_duration};
+use tokito_ui::Tokens;
+use tokito_ui::components::{ActionVariant, Badge, BadgeVariant, Button, TooltipExt};
+use tokito_ui::icons::ph;
 
 pub fn show_inspector(ui: &mut egui::Ui, state: &mut AppState) {
+    let t = tokito_ui::theme::tokens(ui.ctx());
     let Some(entry) = state.active_entry() else {
+        ui.add_space(40.0);
         ui.vertical_centered(|ui| {
-            ui.add_space(40.0);
-            ui.label(
-                RichText::new("Selecciona un vídeo para inspeccionar sus pistas.")
-                    .color(TEXT_MUTED),
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Selecciona un vídeo para ver sus detalles.")
+                        .size(t.typography.body)
+                        .color(t.colors.muted_foreground),
+                )
+                .wrap(),
             );
         });
         return;
     };
 
-    let media = &entry.media;
-    let report = &entry.report;
-    let mut open_sync = false;
+    let media = entry.media.clone();
+    let report = entry.report.clone();
     let mut open_preview = false;
+    let mut open_sync = false;
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        // File header card
-        egui::Frame::new()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .corner_radius(8.0)
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.label(RichText::new(&media.file_name).size(15.0).strong());
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  ·  {}  ·  {}  ·  parser: {:?}",
-                            media.container.as_str().to_ascii_uppercase(),
-                            format_duration(media.duration_ms),
-                            format_bytes(media.size_bytes),
-                            media.parser_source
-                        ))
-                        .size(12.0)
-                        .color(TEXT_MUTED),
-                    );
-                });
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("🎵 Sincronizar subtítulo")
-                        .on_hover_text(
-                            "Abrir panel de forma de onda y sincronización (Ctrl+Shift+S)",
-                        )
-                        .clicked()
-                    {
-                        open_sync = true;
-                    }
-                    if ui
-                        .button("▶ Vista previa")
-                        .on_hover_text("Vista previa rápida con timeline (Espacio)")
-                        .clicked()
-                    {
-                        open_preview = true;
-                    }
-                });
-            });
+    egui::ScrollArea::vertical()
+        .id_salt("muxdesk_details_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
 
-        ui.add_space(8.0);
-
-        // DirectPlay X-Ray verdict card
-        let verdict_color = status_color(report.status);
-        egui::Frame::new()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, verdict_color))
-            .corner_radius(8.0)
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("DirectPlay X-Ray").strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        status_pill(ui, report.status);
-                    });
-                });
-                ui.label(
-                    RichText::new(format!("Perfil activo: {}", report.profile_name))
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(4.0);
-                if report.reasons.is_empty() {
-                    ui.label(
-                        RichText::new("✓ Reproducción directa sin transcodificar vídeo ni audio.")
-                            .color(COLOR_OK)
-                            .size(12.5),
-                    );
-                } else {
-                    for reason in &report.reasons {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} {}",
-                                reason.severity.emoji(),
-                                reason.message
-                            ))
-                            .color(status_color(reason.severity))
-                            .size(12.5),
-                        );
-                    }
-                }
-            });
-
-        ui.add_space(10.0);
-
-        // Video tracks
-        section_header(ui, &format!("Vídeo ({})", media.video_tracks.len()));
-        for v in &media.video_tracks {
-            track_card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("#{}", v.stream_index))
-                            .monospace()
-                            .color(TEXT_MUTED),
-                    );
-                    ui.label(RichText::new(v.summary()).strong());
-                    if let Some(fps) = v.fps {
-                        ui.label(
-                            RichText::new(format!("{fps:.2} fps"))
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                        );
-                    }
-                    lang_badge(ui, &v.language);
-                    if v.flags.default {
-                        flag_badge(ui, "DEFAULT", COLOR_OK);
-                    }
-                });
-                if let Some(t) = &v.title {
-                    ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
-                }
-            });
-        }
-
-        ui.add_space(8.0);
-
-        // Audio tracks
-        section_header(ui, &format!("Audio ({})", media.audio_tracks.len()));
-        if media.audio_tracks.is_empty() {
-            ui.label(
-                RichText::new("Sin pistas de audio")
-                    .color(TEXT_MUTED)
-                    .size(12.0),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&media.file_name)
+                        .size(t.typography.subtitle)
+                        .color(t.colors.foreground),
+                )
+                .wrap(),
             );
-        }
-        for a in &media.audio_tracks {
-            track_card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("#{}", a.stream_index))
-                            .monospace()
-                            .color(TEXT_MUTED),
-                    );
-                    lang_badge(ui, &a.language);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {}",
-                            a.codec.to_ascii_uppercase(),
-                            a.channels
-                                .map(format_channels)
-                                .unwrap_or_else(|| "?".into())
-                        ))
-                        .strong(),
-                    );
-                    if let Some(sr) = a.sample_rate {
-                        ui.label(
-                            RichText::new(format!("{} Hz", sr))
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                        );
-                    }
-                    if a.flags.default {
-                        flag_badge(ui, "DEFAULT", COLOR_OK);
-                    }
-                    if a.flags.forced {
-                        flag_badge(ui, "FORCED", COLOR_WARN);
-                    }
-                });
-                if let Some(t) = &a.title {
-                    ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{}, {}, {}",
+                        media.container.as_str().to_ascii_uppercase(),
+                        format_duration(media.duration_ms),
+                        format_bytes(media.size_bytes)
+                    ))
+                    .size(t.typography.small)
+                    .color(t.colors.muted_foreground),
+                )
+                .wrap(),
+            );
+
+            ui.add_space(10.0);
+            verdict_card(ui, &t, &media, &report);
+
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if Button::new("Vista previa")
+                    .leading_icon(ph::PLAY)
+                    .show(ui, &t)
+                    .tooltip(&t, "Vista previa rápida con línea de tiempo (Espacio)")
+                    .clicked()
+                {
+                    open_preview = true;
+                }
+                if Button::new("Sincronizar subtítulos")
+                    .variant(ActionVariant::Secondary)
+                    .leading_icon(ph::WAVEFORM)
+                    .show(ui, &t)
+                    .tooltip(&t, "Panel de forma de onda y sincronización (Ctrl+Shift+S)")
+                    .clicked()
+                {
+                    open_sync = true;
                 }
             });
-        }
 
-        ui.add_space(8.0);
-
-        // Internal subtitles
-        section_header(
-            ui,
-            &format!("Subtítulos internos ({})", media.subtitle_tracks.len()),
-        );
-        if media.subtitle_tracks.is_empty() {
-            ui.label(
-                RichText::new("Sin subtítulos internos")
-                    .color(TEXT_MUTED)
-                    .size(12.0),
-            );
-        }
-        for s in &media.subtitle_tracks {
-            track_card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("#{}", s.stream_index))
-                            .monospace()
-                            .color(TEXT_MUTED),
-                    );
-                    lang_badge(ui, &s.language);
-                    ui.label(RichText::new(s.codec.to_ascii_uppercase()).strong());
-                    if s.is_bitmap {
-                        flag_badge(ui, "BITMAP / BURN-IN", COLOR_WARN);
-                    }
-                    if s.flags.default {
-                        flag_badge(ui, "DEFAULT", COLOR_OK);
-                    }
-                    if s.flags.forced {
-                        flag_badge(ui, "FORCED", COLOR_WARN);
-                    }
-                });
-                if let Some(t) = &s.title {
-                    ui.label(RichText::new(t).size(11.5).color(TEXT_MUTED));
-                }
-            });
-        }
-
-        ui.add_space(8.0);
-
-        // External subtitles paired by episode/name
-        section_header(
-            ui,
-            &format!(
-                "Subtítulos externos emparejados ({})",
-                media.external_subtitles.len()
-            ),
-        );
-        if media.external_subtitles.is_empty() {
-            ui.label(
-                RichText::new("Ningún .srt/.ass externo detectado para este vídeo.")
-                    .color(TEXT_MUTED)
-                    .size(12.0),
-            );
-        }
-        for ext in &media.external_subtitles {
-            track_card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    lang_badge(ui, &ext.detected_language);
-                    ui.label(RichText::new(&ext.file_name).strong().size(12.0));
-                    flag_badge(ui, &ext.match_reason, COLOR_INFO);
-                    if ext.forced {
-                        flag_badge(ui, "FORCED", COLOR_WARN);
-                    }
-                });
-            });
-        }
-
-        if !media.attachments.is_empty() {
             ui.add_space(8.0);
-            section_header(
-                ui,
-                &format!("Adjuntos / Fuentes ({})", media.attachments.len()),
-            );
-            for att in &media.attachments {
+            let group = |ui: &mut egui::Ui, title: &str, lines: Vec<TrackLine>| {
+                if lines.is_empty() {
+                    return;
+                }
+                ui.add_space(8.0);
                 ui.label(
-                    RichText::new(format!("• {} ({})", att.name, att.mime_type))
-                        .size(11.5)
-                        .color(TEXT_MUTED),
+                    RichText::new(title)
+                        .size(t.typography.label)
+                        .color(t.colors.foreground),
                 );
-            }
-        }
-    });
+                ui.add_space(4.0);
+                well_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for line in &lines {
+                        track_line(ui, &t, line);
+                    }
+                });
+            };
 
-    if open_sync {
-        state.show_sync_panel = true;
-    }
+            group(
+                ui,
+                "Vídeo",
+                media
+                    .video_tracks
+                    .iter()
+                    .map(|v| TrackLine {
+                        icon: TrackIcon::Video,
+                        name: video_summary(v),
+                        detail: match (v.width, v.height, v.fps) {
+                            (Some(w), Some(h), Some(fps)) => {
+                                format!("{w}×{h}, {} fps", decimal(fps, 2))
+                            }
+                            (Some(w), Some(h), None) => format!("{w}×{h}"),
+                            _ => String::new(),
+                        },
+                        title: v.title.clone(),
+                        default: false,
+                        forced: false,
+                    })
+                    .collect(),
+            );
+            group(
+                ui,
+                "Audio",
+                media
+                    .audio_tracks
+                    .iter()
+                    .map(|a| TrackLine {
+                        icon: TrackIcon::Audio,
+                        name: language_name(&a.language),
+                        detail: match a.channels {
+                            Some(ch) => {
+                                format!("{} {}", a.codec.to_ascii_uppercase(), format_channels(ch))
+                            }
+                            None => a.codec.to_ascii_uppercase(),
+                        },
+                        title: a.title.clone(),
+                        default: a.flags.default,
+                        forced: a.flags.forced,
+                    })
+                    .collect(),
+            );
+            let inside = media.subtitle_tracks.iter().map(|s| TrackLine {
+                icon: TrackIcon::Subtitle,
+                name: language_name(&s.language),
+                detail: if s.is_bitmap {
+                    format!("{}, de imagen", s.codec.to_ascii_uppercase())
+                } else {
+                    s.codec.to_ascii_uppercase()
+                },
+                title: s.title.clone(),
+                default: s.flags.default,
+                forced: s.flags.forced,
+            });
+            let outside = media.external_subtitles.iter().map(|e| TrackLine {
+                icon: TrackIcon::Attachment,
+                name: language_name(&e.detected_language),
+                detail: "En archivo aparte".to_string(),
+                title: Some(e.file_name.clone()),
+                default: false,
+                forced: e.forced,
+            });
+            group(ui, "Subtítulos", inside.chain(outside).collect());
+            group(
+                ui,
+                "Adjuntos",
+                media
+                    .attachments
+                    .iter()
+                    .map(|att| TrackLine {
+                        icon: TrackIcon::Attachment,
+                        name: att.name.clone(),
+                        detail: att.mime_type.clone(),
+                        title: None,
+                        default: false,
+                        forced: false,
+                    })
+                    .collect(),
+            );
+        });
+
     if open_preview && !state.show_preview {
         state.toggle_preview();
     }
+    if open_sync {
+        state.show_sync_panel = true;
+    }
 }
 
-fn section_header(ui: &mut egui::Ui, title: &str) {
-    ui.label(RichText::new(title).size(13.0).strong());
-    ui.add_space(2.0);
-}
-
-fn track_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+/// The verdict and its reasons on a tint of the verdict's own colour.
+fn verdict_card(ui: &mut egui::Ui, t: &Tokens, media: &MediaFile, report: &DirectPlayReport) {
+    let color = verdict_color(t, report.status);
+    let unreadable = media.video_tracks.is_empty();
     egui::Frame::new()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, add_contents);
-    ui.add_space(4.0);
-}
-
-fn lang_badge(ui: &mut egui::Ui, lang: &str) {
-    egui::Frame::new()
-        .fill(egui::Color32::from_rgb(45, 52, 74))
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(6, 1))
+        .fill(color.gamma_multiply(0.13))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(lang.to_ascii_uppercase())
-                    .monospace()
-                    .size(11.5)
-                    .strong(),
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let title = match report.status {
+                _ if unreadable => "No se puede leer",
+                CompatStatus::DirectPlay => "Se ve directamente",
+                CompatStatus::DirectStream => "Necesita una conversión ligera",
+                CompatStatus::Transcode => "Hay que recodificarlo",
+                CompatStatus::Unknown => "Sin verificar",
+            };
+            ui.label(RichText::new(title).size(t.typography.body).color(color));
+            let mut lines: Vec<String> = Vec::new();
+            if unreadable {
+                lines.push("El archivo puede estar dañado o incompleto.".to_string());
+                lines.extend(media.parse_warning.clone());
+            } else if report.reasons.is_empty() {
+                lines.push(format!("{} lo admite todo.", report.profile_name));
+            } else {
+                lines.extend(report.reasons.iter().map(|r| r.message.clone()));
+            }
+            for line in lines {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(line)
+                            .size(t.typography.small)
+                            .color(t.colors.foreground),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+}
+
+struct TrackLine {
+    icon: TrackIcon,
+    name: String,
+    detail: String,
+    title: Option<String>,
+    default: bool,
+    forced: bool,
+}
+
+/// Icon, name and technical detail; marks on the right; its title below.
+fn track_line(ui: &mut egui::Ui, t: &Tokens, line: &TrackLine) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        crate::ui::control_row(ui, 20.0, false, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(tokito_ui::icons::icon(
+                track_icon(line.icon),
+                t.sizes.icon_sm,
+                t.colors.muted_foreground,
+            ));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&line.name)
+                        .size(t.typography.label)
+                        .color(t.colors.foreground),
+                )
+                .truncate(),
             );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (on, text) in [(line.default, "Por defecto"), (line.forced, "Forzado")] {
+                    if on {
+                        let _ = Badge::new(text)
+                            .variant(BadgeVariant::Secondary)
+                            .show(ui, t);
+                    }
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&line.detail)
+                                .size(t.typography.small)
+                                .color(t.colors.muted_foreground),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
         });
+        if let Some(title) = line.title.as_deref().filter(|s| !s.trim().is_empty()) {
+            ui.horizontal(|ui| {
+                ui.add_space(t.sizes.icon_sm + 8.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .size(t.typography.small)
+                            .color(t.colors.muted_foreground),
+                    )
+                    .truncate(),
+                );
+            });
+        }
+    });
 }
 
-fn flag_badge(ui: &mut egui::Ui, label: &str, color: egui::Color32) {
-    let bg = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 30);
-    egui::Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0, color))
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(10.5).color(color).strong());
-        });
+/// Spanish decimal with no trailing zeros: 23,98 and 24.
+fn decimal(value: f32, places: usize) -> String {
+    let text = format!("{value:.places$}");
+    text.trim_end_matches('0')
+        .trim_end_matches('.')
+        .replace('.', ",")
 }

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemuxEngine {
@@ -111,18 +112,8 @@ pub fn build_temp_path(source: &Path) -> PathBuf {
     parent.join(format!(".{stem}.muxdesk.tmp.{pid}.{nanos}.{ext}"))
 }
 
-pub fn build_backup_path(source: &Path) -> PathBuf {
-    let base = PathBuf::from(format!("{}.bak", source.display()));
-    if !base.exists() {
-        return base;
-    }
-    for n in 1..1000 {
-        let candidate = PathBuf::from(format!("{}.bak.{n}", source.display()));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    base
+pub fn build_backup_path(source: &Path) -> Result<PathBuf, String> {
+    crate::fsutil::build_backup_path(source)
 }
 
 /// Build lossless `ffmpeg` arguments (`-c copy`) for a FilePlan.
@@ -190,6 +181,12 @@ pub fn build_ffmpeg_args(plan: &FilePlan, temp_output: &Path) -> Vec<String> {
         args.push("mov_text".to_string());
     }
 
+    // Apply video dispositions on OUTPUT stream indices
+    for (out_idx, v) in plan.video_ops.iter().enumerate() {
+        args.push(format!("-disposition:v:{out_idx}"));
+        args.push(ffmpeg_track_disposition(v.new_default, v.new_forced, v));
+    }
+
     // Apply audio metadata & dispositions on OUTPUT stream indices
     for (out_idx, a) in kept_audio.iter().enumerate() {
         args.push(format!("-metadata:s:a:{out_idx}"));
@@ -199,7 +196,7 @@ pub fn build_ffmpeg_args(plan: &FilePlan, temp_output: &Path) -> Vec<String> {
             args.push(format!("title={title}"));
         }
         args.push(format!("-disposition:a:{out_idx}"));
-        args.push(ffmpeg_disposition(a.new_default, a.new_forced));
+        args.push(ffmpeg_track_disposition(a.new_default, a.new_forced, a));
     }
 
     // Apply internal subtitle metadata & dispositions on OUTPUT stream indices
@@ -211,7 +208,7 @@ pub fn build_ffmpeg_args(plan: &FilePlan, temp_output: &Path) -> Vec<String> {
             args.push(format!("title={title}"));
         }
         args.push(format!("-disposition:s:{out_idx}"));
-        args.push(ffmpeg_disposition(s.new_default, s.new_forced));
+        args.push(ffmpeg_track_disposition(s.new_default, s.new_forced, s));
     }
 
     // Apply external subtitle metadata & dispositions
@@ -237,13 +234,63 @@ pub fn build_ffmpeg_args(plan: &FilePlan, temp_output: &Path) -> Vec<String> {
     args
 }
 
-fn ffmpeg_disposition(default: bool, forced: bool) -> String {
-    match (default, forced) {
-        (true, true) => "default+forced".to_string(),
-        (true, false) => "default".to_string(),
-        (false, true) => "forced".to_string(),
-        (false, false) => "0".to_string(),
+fn ffmpeg_track_disposition(
+    default: bool,
+    forced: bool,
+    track: &crate::rules::PlannedTrack,
+) -> String {
+    ffmpeg_disposition_flags(
+        default,
+        forced,
+        track.commentary,
+        track.hearing_impaired,
+        track.visual_impaired,
+        track.original,
+        track.dub,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ffmpeg_disposition_flags(
+    default: bool,
+    forced: bool,
+    commentary: bool,
+    hearing_impaired: bool,
+    visual_impaired: bool,
+    original: bool,
+    dub: bool,
+) -> String {
+    let mut flags = Vec::new();
+    if default {
+        flags.push("default");
     }
+    if forced {
+        flags.push("forced");
+    }
+    if commentary {
+        flags.push("comment");
+    }
+    if hearing_impaired {
+        flags.push("hearing_impaired");
+    }
+    if visual_impaired {
+        flags.push("visual_impaired");
+    }
+    if original {
+        flags.push("original");
+    }
+    if dub {
+        flags.push("dub");
+    }
+    if flags.is_empty() {
+        "0".to_string()
+    } else {
+        flags.join("+")
+    }
+}
+
+fn ffmpeg_disposition(default: bool, forced: bool) -> String {
+    ffmpeg_disposition_flags(default, forced, false, false, false, false, false)
 }
 
 /// Build lossless `mkvmerge` arguments for a FilePlan (MKV/WebM).
@@ -396,6 +443,20 @@ pub fn execute_plan(
         };
     }
 
+    if let Err(err) = verify_source_matches_plan(plan) {
+        return RemuxOutcome {
+            source_path: plan.source_path.clone(),
+            engine,
+            command_preview: String::new(),
+            succeeded: false,
+            skipped: false,
+            cancelled: false,
+            backup_path: None,
+            log: String::new(),
+            error: Some(err),
+        };
+    }
+
     let temp_output = build_temp_path(&plan.source_path);
     let (bin_path, args) = match engine {
         RemuxEngine::Mkvmerge => (
@@ -429,6 +490,26 @@ pub fn execute_plan(
             backup_path: None,
             log: "DRY-RUN: comando no ejecutado.".to_string(),
             error: None,
+        };
+    }
+
+    let temp_dir = plan
+        .source_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let required_space = estimated_temp_space(plan.source_size_bytes);
+    if let Err(space_err) = ensure_sufficient_free_space(temp_dir, required_space) {
+        return RemuxOutcome {
+            source_path: plan.source_path.clone(),
+            engine,
+            command_preview,
+            succeeded: false,
+            skipped: false,
+            cancelled: false,
+            backup_path: None,
+            log: String::new(),
+            error: Some(space_err),
         };
     }
 
@@ -478,75 +559,94 @@ pub fn execute_plan(
         buf
     });
 
-    let mut stdout_log = String::new();
-    let mut cancelled = false;
+    let duration_us = plan
+        .duration_ms
+        .map(|ms| ms.saturating_mul(1000))
+        .unwrap_or(0);
+    let (stdout_log, status, cancelled) = thread::scope(|scope| {
+        let stdout_handle = scope.spawn(move || {
+            let mut log = String::new();
+            if let Some(out_stream) = stdout {
+                let reader = BufReader::new(out_stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    match engine {
+                        RemuxEngine::Ffmpeg => {
+                            if let Some(val) = line.strip_prefix("out_time_us=") {
+                                if let Ok(us) = val.trim().parse::<u64>()
+                                    && duration_us > 0
+                                {
+                                    let frac = (us as f32 / duration_us as f32).clamp(0.0, 0.99);
+                                    if let Some(cb) = on_progress {
+                                        cb(RemuxProgress {
+                                            file_name: plan.file_name.clone(),
+                                            fraction: frac,
+                                            stage: format!(
+                                                "Remux {}%",
+                                                (frac * 100.0).round() as u32
+                                            ),
+                                        });
+                                    }
+                                }
+                            } else if !line.starts_with("frame=")
+                                && !line.starts_with("fps=")
+                                && !line.starts_with("stream_")
+                                && !line.starts_with("bitrate=")
+                                && !line.starts_with("total_size=")
+                                && !line.starts_with("out_time")
+                                && !line.starts_with("dup_frames=")
+                                && !line.starts_with("drop_frames=")
+                                && !line.starts_with("speed=")
+                                && !line.starts_with("progress=")
+                            {
+                                log.push_str(&line);
+                                log.push('\n');
+                            }
+                        }
+                        RemuxEngine::Mkvmerge => {
+                            if let Some(rest) = line.strip_prefix("#GUI#progress ") {
+                                if let Some(pct_str) = rest.trim().strip_suffix('%')
+                                    && let Ok(pct) = pct_str.parse::<f32>()
+                                {
+                                    let frac = (pct / 100.0).clamp(0.0, 0.99);
+                                    if let Some(cb) = on_progress {
+                                        cb(RemuxProgress {
+                                            file_name: plan.file_name.clone(),
+                                            fraction: frac,
+                                            stage: format!("Remux {}%", pct.round() as u32),
+                                        });
+                                    }
+                                }
+                            } else {
+                                log.push_str(&line);
+                                log.push('\n');
+                            }
+                        }
+                    }
+                }
+            }
+            log
+        });
 
-    if let Some(out_stream) = stdout {
-        let reader = BufReader::new(out_stream);
-        let duration_us = plan
-            .duration_ms
-            .map(|ms| ms.saturating_mul(1000))
-            .unwrap_or(0);
-        for line in reader.lines().map_while(Result::ok) {
+        let mut cancelled = false;
+        let status = loop {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 cancelled = true;
                 let _ = child.kill();
-                break;
+                break child.wait();
             }
-            match engine {
-                RemuxEngine::Ffmpeg => {
-                    if let Some(val) = line.strip_prefix("out_time_us=") {
-                        if let Ok(us) = val.trim().parse::<u64>()
-                            && duration_us > 0
-                        {
-                            let frac = (us as f32 / duration_us as f32).clamp(0.0, 0.99);
-                            if let Some(cb) = on_progress {
-                                cb(RemuxProgress {
-                                    file_name: plan.file_name.clone(),
-                                    fraction: frac,
-                                    stage: format!("Remux {}%", (frac * 100.0).round() as u32),
-                                });
-                            }
-                        }
-                    } else if !line.starts_with("frame=")
-                        && !line.starts_with("fps=")
-                        && !line.starts_with("stream_")
-                        && !line.starts_with("bitrate=")
-                        && !line.starts_with("total_size=")
-                        && !line.starts_with("out_time")
-                        && !line.starts_with("dup_frames=")
-                        && !line.starts_with("drop_frames=")
-                        && !line.starts_with("speed=")
-                        && !line.starts_with("progress=")
-                    {
-                        stdout_log.push_str(&line);
-                        stdout_log.push('\n');
-                    }
-                }
-                RemuxEngine::Mkvmerge => {
-                    if let Some(rest) = line.strip_prefix("#GUI#progress ") {
-                        if let Some(pct_str) = rest.trim().strip_suffix('%')
-                            && let Ok(pct) = pct_str.parse::<f32>()
-                        {
-                            let frac = (pct / 100.0).clamp(0.0, 0.99);
-                            if let Some(cb) = on_progress {
-                                cb(RemuxProgress {
-                                    file_name: plan.file_name.clone(),
-                                    fraction: frac,
-                                    stage: format!("Remux {}%", pct.round() as u32),
-                                });
-                            }
-                        }
-                    } else {
-                        stdout_log.push_str(&line);
-                        stdout_log.push('\n');
-                    }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(e);
                 }
             }
-        }
-    }
-
-    let status = child.wait();
+        };
+        let log = stdout_handle.join().unwrap_or_default();
+        (log, status, cancelled)
+    });
     let stderr_log = stderr_handle.join().unwrap_or_default();
     let full_log = format!("{stdout_log}{stderr_log}").trim().to_string();
 
@@ -624,9 +724,28 @@ pub fn execute_plan(
         };
     }
 
+    // Check again immediately before replacing the original.
+    if let Err(stale_err) = verify_source_matches_plan(plan) {
+        let _ = fs::remove_file(&temp_output);
+        return RemuxOutcome {
+            source_path: plan.source_path.clone(),
+            engine,
+            command_preview,
+            succeeded: false,
+            skipped: false,
+            cancelled: false,
+            backup_path: None,
+            log: full_log,
+            error: Some(stale_err),
+        };
+    }
+
     // Safe atomic replacement on the same filesystem
-    let backup_path = match safe_replace_file(&plan.source_path, &temp_output, options.keep_backup)
-    {
+    let backup_path = match crate::fsutil::safe_replace_file(
+        &plan.source_path,
+        &temp_output,
+        options.keep_backup,
+    ) {
         Ok(bp) => bp,
         Err(replace_err) => {
             let _ = fs::remove_file(&temp_output);
@@ -667,6 +786,62 @@ pub fn execute_plan(
         log: full_log,
         error: None,
     }
+}
+
+pub(crate) fn estimated_temp_space(source_bytes: u64) -> u64 {
+    source_bytes
+        .saturating_add(source_bytes / 20)
+        .saturating_add(1_048_576)
+}
+
+pub(crate) fn ensure_sufficient_free_space(
+    directory: &Path,
+    required_bytes: u64,
+) -> Result<(), String> {
+    let available = fs2::available_space(directory).map_err(|e| {
+        format!(
+            "no se pudo consultar el espacio libre en {}: {e}",
+            directory.display()
+        )
+    })?;
+    if available < required_bytes {
+        return Err(format!(
+            "espacio libre insuficiente en {}: se necesitan {} para el archivo temporal y solo hay {} disponibles",
+            directory.display(),
+            crate::model::format_bytes(required_bytes),
+            crate::model::format_bytes(available)
+        ));
+    }
+    Ok(())
+}
+
+fn verify_source_matches_plan(plan: &FilePlan) -> Result<(), String> {
+    let meta = fs::metadata(&plan.source_path)
+        .map_err(|e| format!("no se pudo leer el archivo de origen: {e}"))?;
+    let modified = meta.modified().ok();
+    let mtime_secs = modified
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mtime_nanos = modified
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mtime_changed = if plan.source_mtime_nanos != 0 {
+        mtime_nanos != plan.source_mtime_nanos
+    } else {
+        mtime_secs != plan.source_mtime_secs
+    };
+    if meta.len() != plan.source_size_bytes || mtime_changed {
+        return Err(format!(
+            "el archivo de origen cambió después de crear el plan (tamaño {} vs {}, mtime {} vs {}); vuelve a escanear antes de aplicar",
+            meta.len(),
+            plan.source_size_bytes,
+            mtime_secs,
+            plan.source_mtime_secs
+        ));
+    }
+    Ok(())
 }
 
 /// Execute a slice of `FilePlan`s with bounded parallelism (clamped to `1..=4`;
@@ -791,83 +966,215 @@ fn validate_remuxed_output(
     }
     let inspected = inspect_media_file(temp_output, allow_ffprobe_fallback)
         .map_err(|e| format!("no se pudieron leer las cabeceras del archivo generado: {e}"))?;
+    validate_media_against_plan(&inspected, plan)
+}
 
-    let expected_video = plan.video_ops.len();
-    let expected_audio = plan.kept_audio_ordered().len();
-    let expected_subs = plan.kept_subtitles_ordered().len() + plan.external_subs_to_add.len();
+fn validate_media_against_plan(
+    inspected: &crate::model::MediaFile,
+    plan: &FilePlan,
+) -> Result<(), String> {
+    let expected_audio = plan.kept_audio_ordered();
+    let expected_subs = plan.kept_subtitles_ordered();
 
-    if expected_video > 0 && inspected.video_tracks.len() < expected_video {
+    if inspected.video_tracks.len() != plan.video_ops.len() {
         return Err(format!(
-            "faltan pistas de vídeo (esperadas {expected_video}, encontradas {})",
+            "recuento de pistas de vídeo inesperado (esperadas {}, encontradas {})",
+            plan.video_ops.len(),
             inspected.video_tracks.len()
         ));
     }
-    if expected_audio > 0 && inspected.audio_tracks.len() != expected_audio {
+    if inspected.audio_tracks.len() != expected_audio.len() {
         return Err(format!(
-            "recuento de pistas de audio inesperado (esperadas {expected_audio}, encontradas {})",
+            "recuento de pistas de audio inesperado (esperadas {}, encontradas {})",
+            expected_audio.len(),
             inspected.audio_tracks.len()
         ));
     }
-    if inspected.subtitle_tracks.len() != expected_subs {
+    let expected_sub_count = expected_subs.len() + plan.external_subs_to_add.len();
+    if inspected.subtitle_tracks.len() != expected_sub_count {
         return Err(format!(
-            "recuento de subtítulos inesperado (esperados {expected_subs}, encontrados {})",
+            "recuento de subtítulos inesperado (esperados {expected_sub_count}, encontrados {})",
             inspected.subtitle_tracks.len()
         ));
     }
 
+    for (pos, (actual, expected)) in inspected
+        .video_tracks
+        .iter()
+        .zip(plan.video_ops.iter())
+        .enumerate()
+    {
+        validate_track_fields(
+            "vídeo",
+            pos,
+            &actual.codec,
+            &expected.codec,
+            &actual.language,
+            &expected.new_language,
+            actual.flags.default,
+            expected.new_default,
+            actual.flags.forced,
+            expected.new_forced,
+        )?;
+    }
+
+    for (pos, (actual, expected)) in inspected
+        .audio_tracks
+        .iter()
+        .zip(expected_audio.iter())
+        .enumerate()
+    {
+        validate_track_fields(
+            "audio",
+            pos,
+            &actual.codec,
+            &expected.codec,
+            &actual.language,
+            &expected.new_language,
+            actual.flags.default,
+            expected.new_default,
+            actual.flags.forced,
+            expected.new_forced,
+        )?;
+    }
+
+    let is_mp4_family = matches!(
+        plan.container,
+        ContainerKind::Mp4 | ContainerKind::M4v | ContainerKind::Mov
+    );
+    let force_mov_text = is_mp4_family && !plan.external_subs_to_add.is_empty();
+    for (pos, (actual, expected)) in inspected
+        .subtitle_tracks
+        .iter()
+        .zip(expected_subs.iter())
+        .enumerate()
+    {
+        let expected_codec = if force_mov_text {
+            "mov_text"
+        } else {
+            expected.codec.as_str()
+        };
+        validate_track_fields(
+            "subtítulo",
+            pos,
+            &actual.codec,
+            expected_codec,
+            &actual.language,
+            &expected.new_language,
+            actual.flags.default,
+            expected.new_default,
+            actual.flags.forced,
+            expected.new_forced,
+        )?;
+    }
+    let ext_offset = expected_subs.len();
+    for (i, external) in plan.external_subs_to_add.iter().enumerate() {
+        let pos = ext_offset + i;
+        let Some(actual) = inspected.subtitle_tracks.get(pos) else {
+            return Err(format!("falta el subtítulo externo en la posición {pos}"));
+        };
+        let expected_codec = if force_mov_text {
+            "mov_text".to_string()
+        } else {
+            expected_external_subtitle_codec(&external.format)
+        };
+        validate_track_fields(
+            "subtítulo",
+            pos,
+            &actual.codec,
+            &expected_codec,
+            &actual.language,
+            &external.language,
+            actual.flags.default,
+            external.default,
+            actual.flags.forced,
+            external.forced,
+        )?;
+    }
+
+    if let Some(expected_chapters) = plan.chapter_count {
+        let actual = inspected.chapter_count.ok_or_else(|| {
+            "no se pudo verificar el recuento de capítulos del archivo generado".to_string()
+        })?;
+        if actual != expected_chapters {
+            return Err(format!(
+                "recuento de capítulos inesperado (esperados {expected_chapters}, encontrados {actual})"
+            ));
+        }
+    }
+    if let Some(expected_attachments) = plan.attachment_count {
+        let actual = inspected
+            .attachment_count
+            .unwrap_or(inspected.attachments.len() as u32);
+        if actual != expected_attachments {
+            return Err(format!(
+                "recuento de adjuntos inesperado (esperados {expected_attachments}, encontrados {actual})"
+            ));
+        }
+    }
+    if let Some(expected_duration) = plan.duration_ms {
+        let actual = inspected
+            .duration_ms
+            .ok_or_else(|| "no se pudo verificar la duración del archivo generado".to_string())?;
+        let tolerance = (expected_duration / 100).clamp(250, 5_000);
+        if actual.abs_diff(expected_duration) > tolerance {
+            return Err(format!(
+                "duración inesperada (esperada {expected_duration} ms, encontrada {actual} ms)"
+            ));
+        }
+    }
     Ok(())
 }
 
-fn safe_replace_file(
-    original: &Path,
-    temp_output: &Path,
-    keep_backup: bool,
-) -> Result<Option<PathBuf>, String> {
-    let backup = build_backup_path(original);
-    fs::rename(original, &backup).map_err(|e| {
-        format!(
-            "no se pudo mover el original a backup {}: {e}",
-            backup.display()
-        )
-    })?;
-
-    if let Err(e) = fs::rename(temp_output, original) {
-        // Restore original immediately on rename failure!
-        let _ = fs::rename(&backup, original);
-        return Err(format!("no se pudo instalar el archivo nuevo: {e}"));
+#[allow(clippy::too_many_arguments)]
+fn validate_track_fields(
+    kind: &str,
+    pos: usize,
+    actual_codec: &str,
+    expected_codec: &str,
+    actual_language: &str,
+    expected_language: &str,
+    actual_default: bool,
+    expected_default: bool,
+    actual_forced: bool,
+    expected_forced: bool,
+) -> Result<(), String> {
+    if !actual_codec.eq_ignore_ascii_case(expected_codec) {
+        return Err(format!(
+            "{kind} #{pos}: códec inesperado (esperado {expected_codec}, encontrado {actual_codec})"
+        ));
     }
+    if !actual_language.eq_ignore_ascii_case(expected_language) {
+        return Err(format!(
+            "{kind} #{pos}: idioma inesperado (esperado {expected_language}, encontrado {actual_language})"
+        ));
+    }
+    if actual_default != expected_default {
+        return Err(format!(
+            "{kind} #{pos}: flag default inesperado (esperado {expected_default}, encontrado {actual_default})"
+        ));
+    }
+    if actual_forced != expected_forced {
+        return Err(format!(
+            "{kind} #{pos}: flag forced inesperado (esperado {expected_forced}, encontrado {actual_forced})"
+        ));
+    }
+    Ok(())
+}
 
-    if keep_backup {
-        Ok(Some(backup))
-    } else {
-        let _ = fs::remove_file(&backup);
-        Ok(None)
+fn expected_external_subtitle_codec(format: &str) -> String {
+    match format.to_ascii_lowercase().as_str() {
+        "srt" | "subrip" => "subrip".to_string(),
+        "ass" | "ssa" => "ass".to_string(),
+        "vtt" | "webvtt" => "webvtt".to_string(),
+        "mov_text" => "mov_text".to_string(),
+        other => other.to_string(),
     }
 }
 
 /// Restore a `.bak` backup created by `execute_plan` back over `original`.
 pub fn rollback_backup(original: &Path, backup: &Path) -> Result<(), String> {
-    if !backup.exists() {
-        return Err(format!(
-            "no existe copia de seguridad en {}",
-            backup.display()
-        ));
-    }
-    let discarded = build_temp_path(original);
-    if original.exists() {
-        fs::rename(original, &discarded)
-            .map_err(|e| format!("no se pudo apartar el archivo actual: {e}"))?;
-    }
-    if let Err(e) = fs::rename(backup, original) {
-        if discarded.exists() {
-            let _ = fs::rename(&discarded, original);
-        }
-        return Err(format!("no se pudo restaurar el backup: {e}"));
-    }
-    if discarded.exists() {
-        let _ = fs::remove_file(&discarded);
-    }
-    Ok(())
+    crate::fsutil::rollback_backup(original, backup)
 }
 
 fn shell_preview(args: &[String]) -> String {
@@ -881,4 +1188,26 @@ fn shell_preview(args: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_when_free_space_is_insufficient() {
+        let dir = std::env::temp_dir();
+        let err = ensure_sufficient_free_space(&dir, u64::MAX)
+            .expect_err("impossible requirement must fail");
+        assert!(
+            err.to_ascii_lowercase().contains("espacio"),
+            "expected clear free-space error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn accepts_small_space_requirement() {
+        let dir = std::env::temp_dir();
+        ensure_sufficient_free_space(&dir, 1).expect("1 byte should be available");
+    }
 }

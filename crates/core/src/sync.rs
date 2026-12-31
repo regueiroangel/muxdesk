@@ -517,6 +517,15 @@ pub fn shift_internal_subtitle_lossless(
     }
 
     let temp_output = build_video_temp_path(video_path);
+    let temp_dir = temp_output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let source_bytes = fs::metadata(video_path).map(|m| m.len()).unwrap_or(0);
+    crate::remux::ensure_sufficient_free_space(
+        temp_dir,
+        crate::remux::estimated_temp_space(source_bytes),
+    )?;
     let offset_secs = offset_ms as f64 / 1000.0;
     // `setts` adjusts packet timestamps (PTS+DTS) in the stream timebase (TB).
     // Using the subtitle-only bitstream filter keeps video/audio packets untouched.
@@ -541,17 +550,18 @@ pub fn shift_internal_subtitle_lossless(
         .arg("-map_chapters")
         .arg("0")
         .arg(&temp_output)
+        .arg("-map")
+        .arg(format!("0:s:{sub_stream_index}"))
+        .arg("-c:s")
+        .arg("copy")
+        .arg("-f")
+        .arg("framecrc")
+        .arg("pipe:1")
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("no se pudo ejecutar ffmpeg: {e}"))?;
 
-    let log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-    .trim()
-    .to_string();
+    let log = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
     if !output.status.success() {
         let _ = fs::remove_file(&temp_output);
@@ -573,11 +583,18 @@ pub fn shift_internal_subtitle_lossless(
         return Err("el archivo temporal generado está vacío (0 bytes)".to_string());
     }
 
-    let shifted_cues = extract_internal_subtitle(&temp_output, sub_stream_index, tools)
-        .map(|doc| doc.cues.len())
-        .unwrap_or(0);
+    // Count shifted subtitle packets emitted by the single-pass `framecrc` output
+    // without re-reading the entire remuxed video file a second time.
+    let shifted_cues = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+        .count();
 
-    let backup_path = match safe_replace_video(video_path, &temp_output, keep_backup) {
+    let backup_path = match crate::fsutil::safe_replace_file(video_path, &temp_output, keep_backup)
+    {
         Ok(backup) => backup,
         Err(e) => {
             let _ = fs::remove_file(&temp_output);
@@ -619,44 +636,6 @@ fn build_video_temp_path(source: &Path) -> PathBuf {
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     parent.join(format!(".{stem}.muxdesk.sync.tmp.{pid}.{nanos}.{ext}"))
-}
-
-fn build_backup_path(source: &Path) -> PathBuf {
-    let base = PathBuf::from(format!("{}.bak", source.display()));
-    if !base.exists() {
-        return base;
-    }
-    for n in 1..1000 {
-        let candidate = PathBuf::from(format!("{}.bak.{n}", source.display()));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    base
-}
-
-fn safe_replace_video(
-    original: &Path,
-    temp_output: &Path,
-    keep_backup: bool,
-) -> Result<Option<PathBuf>, String> {
-    let backup = build_backup_path(original);
-    fs::rename(original, &backup).map_err(|e| {
-        format!(
-            "no se pudo mover el original a backup {}: {e}",
-            backup.display()
-        )
-    })?;
-    if let Err(e) = fs::rename(temp_output, original) {
-        let _ = fs::rename(&backup, original);
-        return Err(format!("no se pudo instalar el archivo nuevo: {e}"));
-    }
-    if keep_backup {
-        Ok(Some(backup))
-    } else {
-        let _ = fs::remove_file(&backup);
-        Ok(None)
-    }
 }
 
 /// Invoke `alass` (if installed) to auto-align an external subtitle against a video/reference.

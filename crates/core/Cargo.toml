@@ -11,6 +11,5 @@ serde_json.workspace = true
 toml.workspace = true
 walkdir.workspace = true
 rayon.workspace = true
-regex.workspace = true
-rusqlite.workspace = true
 dirs.workspace = true
+fs2 = "0.4"

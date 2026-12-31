@@ -34,6 +34,20 @@ impl ToolAvailability {
         }
     }
 
+    /// Detect external tools on PATH without spawning `--version` subprocesses.
+    pub fn detect_fast() -> Self {
+        let ffmpeg = probe_tool_path_only("ffmpeg", &["ffmpeg"]);
+        let ffprobe = probe_tool_path_only("ffprobe", &["ffprobe"]);
+        let mkvmerge = probe_tool_path_only("mkvmerge", &["mkvmerge"]);
+        let alass = probe_tool_path_only("alass", &["alass", "alass-cli"]);
+        Self {
+            ffmpeg,
+            ffprobe,
+            mkvmerge,
+            alass,
+        }
+    }
+
     pub fn can_remux_mkv(&self) -> bool {
         self.mkvmerge.available || self.ffmpeg.available
     }
@@ -64,6 +78,25 @@ impl ToolAvailability {
             missing.push("alass");
         }
         missing
+    }
+}
+
+fn probe_tool_path_only(display_name: &str, candidates: &[&str]) -> ToolInfo {
+    for candidate in candidates {
+        if let Some(path) = find_in_path(candidate) {
+            return ToolInfo {
+                name: display_name.to_string(),
+                available: true,
+                path: Some(path),
+                version: None,
+            };
+        }
+    }
+    ToolInfo {
+        name: display_name.to_string(),
+        available: false,
+        path: None,
+        version: None,
     }
 }
 

@@ -9,7 +9,7 @@ use muxdesk_core::{
     save_cached_waveform, scan_directory, shift_internal_subtitle_lossless, shift_subtitle_file,
     test_connection, trigger_library_refresh,
 };
-use std::io::Write;
+use std::io::{BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -101,9 +101,12 @@ enum Commands {
         /// Muestra únicamente el plan/diff exacto sin modificar ningún archivo
         #[arg(long)]
         dry_run: bool,
-        /// Desactiva la creación de copias de seguridad .bak (por defecto se conservan)
+        /// Elimina permanentemente los archivos originales tras un remux correcto (sin copia .bak)
         #[arg(long)]
         no_backup: bool,
+        /// Aplica los cambios sin pedir confirmación interactiva
+        #[arg(long)]
+        yes: bool,
         #[arg(long)]
         no_recursive: bool,
         /// Número de remux lossless en paralelo (1..=4, por defecto 2)
@@ -176,7 +179,7 @@ enum Commands {
         #[command(subcommand)]
         action: JellyfinAction,
     },
-    /// Mide el rendimiento de escaneo frío (sin caché) frente a caliente (caché SQLite)
+    /// Mide el rendimiento de escaneo frío (sin caché) frente a caliente (con caché)
     Bench { dir: PathBuf },
     /// Muestra el estado de herramientas externas opcionales (ffmpeg, ffprobe, mkvmerge, alass)
     Tools,
@@ -244,7 +247,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let opts = ScanOptions {
                 recursive: !no_recursive,
                 use_cache: !no_cache,
-                allow_ffprobe_fallback: ToolAvailability::detect().ffprobe.available,
+                allow_ffprobe_fallback: muxdesk_core::tools::find_in_path("ffprobe").is_some(),
                 max_threads: threads,
             };
             let res = scan_directory(&dir, &opts, cache.as_ref(), None, None);
@@ -255,20 +258,24 @@ fn run(cli: Cli) -> Result<(), String> {
             }
 
             let files_per_sec = res.files.len() as f64 / (res.elapsed_ms.max(1) as f64 / 1000.0);
-            println!(
+            let mut stdout = BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+            let _ = writeln!(
+                stdout,
                 "Escaneados {} archivos en {} ms ({} desde caché, {:.1} archivos/s):",
                 res.files.len(),
                 res.elapsed_ms,
                 res.cache_hits,
                 files_per_sec
             );
-            println!(
+            let _ = writeln!(
+                stdout,
                 "{:<38} {:>8} {:>9}  {:<18} {:<16} Subtítulos",
                 "Archivo", "Duración", "Tamaño", "Vídeo", "Audios"
             );
-            println!("{}", "-".repeat(108));
+            let _ = writeln!(stdout, "{}", "-".repeat(108));
             for f in &res.files {
-                println!(
+                let _ = writeln!(
+                    stdout,
                     "{:<38} {:>8} {:>9}  {:<18} {:<16} {}",
                     truncate(&f.file_name, 38),
                     format_duration(f.duration_ms),
@@ -278,6 +285,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     f.subtitle_summary()
                 );
             }
+            let _ = stdout.flush();
             for (path, err) in &res.errors {
                 eprintln!("  [aviso] {}: {err}", path.display());
             }
@@ -295,7 +303,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let opts = ScanOptions {
                 recursive: !no_recursive,
                 use_cache: true,
-                allow_ffprobe_fallback: ToolAvailability::detect().ffprobe.available,
+                allow_ffprobe_fallback: muxdesk_core::tools::find_in_path("ffprobe").is_some(),
                 ..Default::default()
             };
             let res = scan_directory(&dir, &opts, cache.as_ref(), None, None);
@@ -325,6 +333,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
             let mut ok_n = 0;
             let mut warn_n = 0;
+            let mut unknown_n = 0;
             let mut bad_n = 0;
             println!(
                 "DirectPlay X-Ray — Perfil: {} ({} archivos, {} ms)",
@@ -336,6 +345,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 match report.status {
                     CompatStatus::DirectPlay => ok_n += 1,
                     CompatStatus::DirectStream => warn_n += 1,
+                    CompatStatus::Unknown => unknown_n += 1,
                     CompatStatus::Transcode => bad_n += 1,
                 }
                 println!(
@@ -350,7 +360,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
             println!(
-                "\nResumen: 🟢 DirectPlay={ok_n}  🟡 Remux/Audio={warn_n}  🔴 Transcode={bad_n}"
+                "\nResumen: 🟢 DirectPlay={ok_n}  🟡 Remux/Audio={warn_n}  ⚪ Sin verificar={unknown_n}  🔴 Transcode={bad_n}"
             );
             Ok(())
         }
@@ -359,6 +369,7 @@ fn run(cli: Cli) -> Result<(), String> {
             rule,
             dry_run,
             no_backup,
+            yes,
             no_recursive,
             jobs,
             jellyfin_url,
@@ -371,7 +382,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if no_backup {
                 batch_rule.keep_backup = false;
             }
-            let tools = ToolAvailability::detect();
+            let tools = ToolAvailability::detect_fast();
             let cache = MetadataCache::open_default().ok();
             let opts = ScanOptions {
                 recursive: !no_recursive,
@@ -417,13 +428,41 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
 
+            let changed_plans: Vec<_> = plans.iter().filter(|p| p.has_changes).cloned().collect();
+            if changed_plans.is_empty() {
+                println!("\nNo hay cambios que aplicar.");
+                return Ok(());
+            }
+
+            if !yes {
+                if !std::io::stdin().is_terminal() {
+                    return Err(
+                        "se requiere confirmación para aplicar cambios (terminal no interactiva); vuelve a ejecutar con --yes para aplicar sin preguntar."
+                            .to_string(),
+                    );
+                }
+                print!(
+                    "\n¿Aplicar cambios a {} archivo(s)? [y/N] ",
+                    changed_plans.len()
+                );
+                let _ = std::io::stdout().flush();
+                let mut answer = String::new();
+                std::io::stdin()
+                    .read_line(&mut answer)
+                    .map_err(|e| format!("no se pudo leer la confirmación: {e}"))?;
+                let answer = answer.trim().to_ascii_lowercase();
+                if !matches!(answer.as_str(), "y" | "yes" | "s" | "si" | "sí") {
+                    println!("Cancelado; no se modificó ningún archivo.");
+                    return Ok(());
+                }
+            }
+
             let remux_opts = RemuxOptions {
                 keep_backup: batch_rule.keep_backup,
                 dry_run: false,
                 force_engine: None,
             };
 
-            let changed_plans: Vec<_> = plans.iter().filter(|p| p.has_changes).cloned().collect();
             let workers = jobs.clamp(1, 4);
             println!(
                 "Ejecutando {} archivo(s) con {} job(s)...",
@@ -525,26 +564,36 @@ fn run(cli: Cli) -> Result<(), String> {
                     video.display()
                 ));
             }
-            let tools = ToolAvailability::detect();
+            let tools = ToolAvailability::detect_fast();
             let use_auto = auto || offset_ms.is_none();
 
             if let Some(sub_idx) = internal_sub {
-                let doc = extract_internal_subtitle(&video, sub_idx, &tools)?;
-                let (offset_ms, method) = resolve_sync_offset(
+                let resolved_offset = if use_auto || dry_run {
+                    let doc = extract_internal_subtitle(&video, sub_idx, &tools)?;
+                    let (offset_ms, method) = resolve_sync_offset(
+                        &video,
+                        &doc,
+                        offset_ms,
+                        use_auto,
+                        audio_stream,
+                        max_search_ms,
+                        &tools,
+                    )?;
+                    if dry_run {
+                        print_dry_run(&doc, offset_ms, &method);
+                        return Ok(());
+                    }
+                    offset_ms
+                } else {
+                    offset_ms.unwrap_or(0)
+                };
+                let result = shift_internal_subtitle_lossless(
                     &video,
-                    &doc,
-                    offset_ms,
-                    use_auto,
-                    audio_stream,
-                    max_search_ms,
+                    sub_idx,
+                    resolved_offset,
+                    true,
                     &tools,
                 )?;
-                if dry_run {
-                    print_dry_run(&doc, offset_ms, &method);
-                    return Ok(());
-                }
-                let result =
-                    shift_internal_subtitle_lossless(&video, sub_idx, offset_ms, true, &tools)?;
                 println!(
                     "✓ Subtítulo interno {} → {}\n  {}",
                     sub_idx,
@@ -622,7 +671,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 subtitle_stream_index: None,
                 use_hw_if_available: !no_hw,
             };
-            let tools = ToolAvailability::detect();
+            let tools = ToolAvailability::detect_fast();
             let progress = |fraction: f32, status: &str| {
                 let mut stderr = std::io::stderr().lock();
                 let _ = write!(stderr, "\r  {status} ({:.0}%)", fraction * 100.0);
@@ -680,8 +729,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::Bench { dir } => {
             ensure_directory(&dir)?;
-            let tools = ToolAvailability::detect();
-            let allow_ffprobe = tools.ffprobe.available;
+            let allow_ffprobe = muxdesk_core::tools::find_in_path("ffprobe").is_some();
 
             let cold_opts = ScanOptions {
                 recursive: true,
@@ -699,7 +747,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 std::env::temp_dir().join(format!("muxdesk-bench-{}-{stamp}", std::process::id()));
             std::fs::create_dir_all(&bench_dir)
                 .map_err(|e| format!("no se pudo crear directorio temporal: {e}"))?;
-            let db_path = bench_dir.join("bench.sqlite");
+            let db_path = bench_dir.join("bench.cache");
             let cache = match MetadataCache::open(&db_path) {
                 Ok(cache) => cache,
                 Err(err) => {
@@ -730,7 +778,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 cold_rate
             );
             println!(
-                "  Caliente (caché SQLite): {} ms — {} archivos ({} hits), {:.1} archivos/s",
+                "  Caliente (caché): {} ms — {} archivos ({} hits), {:.1} archivos/s",
                 warm.elapsed_ms,
                 warm.files.len(),
                 warm.cache_hits,

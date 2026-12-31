@@ -1,15 +1,16 @@
 use eframe::egui;
 use muxdesk_core::{
-    AutoAlignProposal, BatchRule, ClipOutcome, ClipPreset, ClipRequest, CompatStatus,
-    DirectPlayProfile, DirectPlayReport, FilePlan, JellyfinConfig, MediaFile, MetadataCache,
-    PreviewFrame, RemuxOptions, RemuxOutcome, ScanOptions, ScanProgress, SubtitleCue,
-    SubtitleDocument, SyncResult, ToolAvailability, WaveformData, builtin_profiles, cues_near,
-    evaluate_directplay, execute_batch_plans, export_clip, extract_internal_subtitle,
-    extract_preview_frame, extract_short_audio_preview, extract_waveform, format_timecode,
-    load_cached_waveform, load_jellyfin_config, load_profile_from_file, parse_subtitle_file,
-    parse_timecode, plan_file, play_short_preview_external, propose_auto_align, rollback_backup,
-    save_cached_waveform, save_jellyfin_config, scan_directory, shift_internal_subtitle_lossless,
-    shift_subtitle_file, test_connection, trigger_library_refresh,
+    AutoAlignProposal, BatchRule, ClipOutcome, ClipPreset, ClipRequest, CompatReason, CompatStatus,
+    ContainerKind, DirectPlayProfile, DirectPlayReport, FilePlan, JellyfinConfig, MediaFile,
+    MetadataCache, ParserSource, PreviewFrame, ReasonCategory, RemuxOptions, RemuxOutcome,
+    ScanOptions, ScanProgress, SubtitleCue, SubtitleDocument, SyncResult, ToolAvailability,
+    WaveformData, builtin_profiles, cues_near, evaluate_directplay, execute_batch_plans,
+    export_clip, extract_internal_subtitle, extract_preview_frame, extract_short_audio_preview,
+    extract_waveform, format_timecode, load_cached_waveform, load_jellyfin_config,
+    load_profile_from_file, normalize_language, parse_subtitle_file, parse_timecode, plan_file,
+    play_short_preview_external, propose_auto_align, rollback_backup, save_cached_waveform,
+    save_jellyfin_config, scan_directory, shift_internal_subtitle_lossless, shift_subtitle_file,
+    test_connection, trigger_library_refresh,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Instant;
+use tokito_ui::components::ToastStack;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
@@ -32,6 +34,7 @@ pub enum StatusFilter {
     DirectPlay,
     DirectStream,
     Transcode,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +86,6 @@ pub struct FileEntry {
 
 #[derive(Debug)]
 pub enum BgEvent {
-    ToolsDetected(ToolAvailability),
     FolderPicked(PathBuf),
     ProfileLoaded(Result<DirectPlayProfile, String>),
     RuleLoaded(Result<BatchRule, String>),
@@ -101,6 +103,7 @@ pub enum BgEvent {
         total: usize,
         file_name: String,
         fraction: f32,
+        file_fraction: f32,
         stage: String,
     },
     RemuxFileOutcome(RemuxOutcome),
@@ -155,11 +158,15 @@ pub struct RuleFormDraft {
     pub name: String,
     pub keep_audio_csv: String,
     pub keep_subs_csv: String,
+    pub remove_audio_csv: String,
+    pub remove_subs_csv: String,
     pub drop_unmatched_audio: bool,
     pub drop_unmatched_subs: bool,
     pub drop_bitmap_subs: bool,
     pub remap_from: String,
     pub remap_to: String,
+    /// Remaps beyond the one the form can edit; they survive a round trip.
+    extra_remaps: BTreeMap<String, String>,
     pub audio_order_csv: String,
     pub sub_order_csv: String,
     pub default_audio_lang: String,
@@ -183,11 +190,19 @@ impl RuleFormDraft {
             name: rule.name.clone(),
             keep_audio_csv: rule.keep_audio_languages.join(", "),
             keep_subs_csv: rule.keep_subtitle_languages.join(", "),
+            remove_audio_csv: rule.remove_audio_languages.join(", "),
+            remove_subs_csv: rule.remove_subtitle_languages.join(", "),
             drop_unmatched_audio: rule.drop_unmatched_audio,
             drop_unmatched_subs: rule.drop_unmatched_subtitles,
             drop_bitmap_subs: rule.drop_bitmap_subtitles,
             remap_from,
             remap_to,
+            extra_remaps: rule
+                .remap_languages
+                .iter()
+                .skip(1)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             audio_order_csv: rule.preferred_audio_order.join(", "),
             sub_order_csv: rule.preferred_subtitle_order.join(", "),
             default_audio_lang: rule.default_audio_language.clone().unwrap_or_default(),
@@ -205,10 +220,12 @@ impl RuleFormDraft {
         rule.name = self.name.trim().to_string();
         rule.keep_audio_languages = split_csv(&self.keep_audio_csv);
         rule.keep_subtitle_languages = split_csv(&self.keep_subs_csv);
+        rule.remove_audio_languages = split_csv(&self.remove_audio_csv);
+        rule.remove_subtitle_languages = split_csv(&self.remove_subs_csv);
         rule.drop_unmatched_audio = self.drop_unmatched_audio;
         rule.drop_unmatched_subtitles = self.drop_unmatched_subs;
         rule.drop_bitmap_subtitles = self.drop_bitmap_subs;
-        rule.remap_languages = BTreeMap::new();
+        rule.remap_languages = self.extra_remaps.clone();
         if !self.remap_from.trim().is_empty() && !self.remap_to.trim().is_empty() {
             rule.remap_languages.insert(
                 self.remap_from.trim().to_string(),
@@ -230,6 +247,95 @@ impl RuleFormDraft {
         rule.keep_backup = self.keep_backup;
         rule
     }
+
+    /// Whether the plan keeps this audio language. Without a keep list every
+    /// language stays unless it was unticked.
+    pub fn keeps_audio_lang(&self, lang: &str) -> bool {
+        keeps_language(
+            &self.keep_audio_csv,
+            self.drop_unmatched_audio,
+            &self.remove_audio_csv,
+            lang,
+        )
+    }
+
+    pub fn keeps_subs_lang(&self, lang: &str) -> bool {
+        keeps_language(
+            &self.keep_subs_csv,
+            self.drop_unmatched_subs,
+            &self.remove_subs_csv,
+            lang,
+        )
+    }
+
+    /// Tick or untick an audio language. Languages already present in the rule
+    /// are kept even if the current folder does not contain them.
+    pub fn set_keep_audio_lang(&mut self, lang: &str, keep: bool) {
+        set_language(
+            &mut self.keep_audio_csv,
+            self.drop_unmatched_audio,
+            &mut self.remove_audio_csv,
+            lang,
+            keep,
+        );
+    }
+
+    /// Tick or untick a subtitle language.
+    pub fn set_keep_subs_lang(&mut self, lang: &str, keep: bool) {
+        set_language(
+            &mut self.keep_subs_csv,
+            self.drop_unmatched_subs,
+            &mut self.remove_subs_csv,
+            lang,
+            keep,
+        );
+    }
+}
+
+fn csv_has_language(csv: &str, lang: &str) -> bool {
+    let target = normalize_language(lang);
+    split_csv(csv)
+        .iter()
+        .any(|l| normalize_language(l) == target)
+}
+
+fn keeps_language(keep_csv: &str, drop_unmatched: bool, remove_csv: &str, lang: &str) -> bool {
+    let has_keep_list = drop_unmatched && !split_csv(keep_csv).is_empty();
+    !csv_has_language(remove_csv, lang) && (!has_keep_list || csv_has_language(keep_csv, lang))
+}
+
+fn set_language(
+    keep_csv: &mut String,
+    drop_unmatched: bool,
+    remove_csv: &mut String,
+    lang: &str,
+    keep: bool,
+) {
+    *remove_csv = update_language_csv(remove_csv, lang, !keep);
+    let has_keep_list = drop_unmatched && !split_csv(keep_csv).is_empty();
+    if !has_keep_list {
+        return;
+    }
+    let next = update_language_csv(keep_csv, lang, keep);
+    // An empty keep list means "keep everything", so the last language stays
+    // listed and the remove list takes it out.
+    if !next.is_empty() {
+        *keep_csv = next;
+    }
+}
+
+fn update_language_csv(csv: &str, lang: &str, keep: bool) -> String {
+    let mut langs = split_csv(csv);
+    let target = normalize_language(lang);
+    let existing = langs.iter().position(|l| normalize_language(l) == target);
+    if keep {
+        if existing.is_none() {
+            langs.push(target);
+        }
+    } else if let Some(idx) = existing {
+        langs.remove(idx);
+    }
+    langs.join(", ")
 }
 
 fn split_csv(raw: &str) -> Vec<String> {
@@ -298,7 +404,6 @@ pub struct AppState {
     pub rx: Receiver<BgEvent>,
 
     pub tools: Option<ToolAvailability>,
-    pub show_tool_banner: bool,
 
     pub folder_input: String,
     pub current_folder: Option<PathBuf>,
@@ -339,10 +444,18 @@ pub struct AppState {
     pub remux_cancel: Option<Arc<AtomicBool>>,
     pub remux_progress_text: String,
     pub remux_progress_frac: f32,
+    pub remux_current_file: String,
+    pub remux_current_fraction: f32,
+    pub remux_current_index: usize,
+    pub remux_total: usize,
+    pub remux_stage: String,
     pub remux_outcomes: Vec<RemuxOutcome>,
     pub expanded_log_idx: Option<usize>,
+    pub pending_apply_without_backup: bool,
 
     pub toast_message: Option<(String, bool)>,
+    pub toasts: ToastStack,
+    pub show_jellyfin_dialog: bool,
 
     // --- Phase 2: waveform + subtitle sync panel ---
     pub show_sync_panel: bool,
@@ -355,6 +468,7 @@ pub struct AppState {
     pub sync_doc_failed_key: Option<String>,
     pub sync_doc_error: Option<String>,
     pub sync_offset_ms: i64,
+    pub sync_offset_text: String,
     pub waveform: Option<WaveformData>,
     /// Precomputed max-pool LOD levels of `waveform.peaks` (2x, 4x, 8x…).
     /// Avoids rescanning millions of peaks on every waveform repaint.
@@ -427,17 +541,13 @@ impl AppState {
     pub fn new(initial_folder: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::channel();
 
-        // Detect ffmpeg / ffprobe / mkvmerge / alass off the UI thread at startup
-        let tx_tools = tx.clone();
-        thread::spawn(move || {
-            let detected = ToolAvailability::detect();
-            let _ = tx_tools.send(BgEvent::ToolsDetected(detected));
-        });
+        // PATH-only probe: avoids spawning a worker thread and 4 version subprocesses at startup.
+        let tools = Some(ToolAvailability::detect_fast());
 
         let profiles = builtin_profiles();
         let default_profile_idx = profiles
             .iter()
-            .position(|p| p.id == "vaapi_modest")
+            .position(|p| p.id == "generic_tv")
             .unwrap_or(0);
         let rule = BatchRule::default();
         let rule_draft = RuleFormDraft::from_rule(&rule);
@@ -447,8 +557,7 @@ impl AppState {
         let mut state = Self {
             tx,
             rx,
-            tools: None,
-            show_tool_banner: true,
+            tools,
             folder_input: initial_folder
                 .as_ref()
                 .map(|p| p.display().to_string())
@@ -484,9 +593,17 @@ impl AppState {
             remux_cancel: None,
             remux_progress_text: String::new(),
             remux_progress_frac: 0.0,
+            remux_current_file: String::new(),
+            remux_current_fraction: 0.0,
+            remux_current_index: 0,
+            remux_total: 0,
+            remux_stage: String::new(),
             remux_outcomes: Vec::new(),
             expanded_log_idx: None,
+            pending_apply_without_backup: false,
             toast_message: None,
+            toasts: ToastStack::default(),
+            show_jellyfin_dialog: false,
             show_sync_panel: false,
             sync_file_path: None,
             sync_audio_stream_index: 0,
@@ -497,6 +614,7 @@ impl AppState {
             sync_doc_failed_key: None,
             sync_doc_error: None,
             sync_offset_ms: 0,
+            sync_offset_text: "0".to_string(),
             waveform: None,
             waveform_lod: Vec::new(),
             waveform_key: None,
@@ -601,6 +719,7 @@ impl AppState {
                 StatusFilter::DirectPlay => entry.report.status == CompatStatus::DirectPlay,
                 StatusFilter::DirectStream => entry.report.status == CompatStatus::DirectStream,
                 StatusFilter::Transcode => entry.report.status == CompatStatus::Transcode,
+                StatusFilter::Unknown => entry.report.status == CompatStatus::Unknown,
             };
             if !status_ok {
                 continue;
@@ -672,15 +791,6 @@ impl AppState {
             sort: self.sort_column,
             asc: self.sort_asc,
         });
-    }
-
-    pub fn toggle_sort(&mut self, column: SortColumn) {
-        if self.sort_column == column {
-            self.sort_asc = !self.sort_asc;
-        } else {
-            self.sort_column = column;
-            self.sort_asc = true;
-        }
     }
 
     pub fn navigate_selection(&mut self, delta: i32) {
@@ -927,9 +1037,15 @@ impl AppState {
         };
 
         self.is_remuxing = true;
+        self.pending_apply_without_backup = false;
         self.remux_outcomes.clear();
         self.expanded_log_idx = None;
         self.remux_progress_frac = 0.0;
+        self.remux_current_file.clear();
+        self.remux_current_fraction = 0.0;
+        self.remux_current_index = 0;
+        self.remux_total = plans.len();
+        self.remux_stage.clear();
         self.remux_progress_text = format!("Iniciando lote ({} archivos)...", plans.len());
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -960,6 +1076,7 @@ impl AppState {
                         total: tot,
                         file_name: p.file_name,
                         fraction: overall.clamp(0.0, 1.0),
+                        file_fraction: p.fraction.clamp(0.0, 1.0),
                         stage: p.stage,
                     });
                 }),
@@ -982,35 +1099,47 @@ impl AppState {
         }
     }
 
-    pub fn rollback_outcome(&mut self, idx: usize) {
-        let Some(outcome) = self.remux_outcomes.get(idx) else {
-            return;
-        };
-        let Some(backup) = outcome.backup_path.clone() else {
-            return;
-        };
-        let source = outcome.source_path.clone();
-        match rollback_backup(&source, &backup) {
-            Ok(()) => {
-                if let Ok(cache) = MetadataCache::open_default() {
-                    let _ = cache.invalidate(&source);
+    /// Restore every original that still has a backup from the last batch.
+    pub fn rollback_all_outcomes(&mut self) {
+        let mut restored = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for outcome in &mut self.remux_outcomes {
+            let Some(backup) = outcome.backup_path.clone() else {
+                continue;
+            };
+            match rollback_backup(&outcome.source_path, &backup) {
+                Ok(()) => {
+                    if let Ok(cache) = MetadataCache::open_default() {
+                        let _ = cache.invalidate(&outcome.source_path);
+                    }
+                    outcome.backup_path = None;
+                    outcome
+                        .log
+                        .push_str("\n[DESHACER] Original restaurado desde la copia de seguridad.");
+                    restored += 1;
                 }
-                if let Some(o) = self.remux_outcomes.get_mut(idx) {
-                    o.backup_path = None;
-                    o.log
-                        .push_str("\n[ROLLBACK] Original restaurado desde copia de seguridad.");
-                }
-                self.toast_message = Some((
-                    format!("Rollback completado para {}", source.display()),
-                    false,
-                ));
-                if let Some(dir) = self.current_folder.clone() {
-                    self.start_scan(dir);
+                Err(err) => {
+                    failed.push(format!("{}: {err}", outcome.source_path.display()));
                 }
             }
-            Err(err) => {
-                self.toast_message = Some((format!("Error en rollback: {err}"), true));
+        }
+        if restored > 0 {
+            self.toast_message = Some((
+                format!(
+                    "Deshecho: {}.",
+                    crate::ui::count_of(restored, "archivo restaurado", "archivos restaurados")
+                ),
+                false,
+            ));
+            if let Some(dir) = self.current_folder.clone() {
+                self.start_scan(dir);
             }
+        }
+        if !failed.is_empty() {
+            self.toast_message = Some((
+                format!("No se pudo deshacer todo: {}", failed.join("; ")),
+                true,
+            ));
         }
     }
 
@@ -1051,8 +1180,9 @@ impl AppState {
         self.sync_doc_failed_key = None;
         self.sync_doc_error = None;
         self.sync_offset_ms = 0;
+        self.sync_offset_text = "0".to_string();
         self.waveform = None;
-        self.waveform_lod.clear();
+        self.waveform_lod = Vec::new();
         self.waveform_key = None;
         self.waveform_loading_key = None;
         self.waveform_failed_key = None;
@@ -1071,7 +1201,32 @@ impl AppState {
         self.sync_apply_running = false;
         self.sync_last_result = None;
         self.sync_near_key = None;
-        self.sync_near_cues.clear();
+        self.sync_near_cues = Vec::new();
+    }
+
+    /// Release reloadable waveform and subtitle buffers when neither the sync
+    /// panel nor the preview modal is visible.
+    pub fn release_inactive_sync_buffers(&mut self) {
+        if self.show_sync_panel
+            || self.show_preview
+            || self.sync_auto_running
+            || self.sync_apply_running
+            || self.waveform_loading_key.is_some()
+            || self.sync_doc_loading_key.is_some()
+        {
+            return;
+        }
+        if self.waveform.is_some() || !self.waveform_lod.is_empty() {
+            self.waveform = None;
+            self.waveform_lod = Vec::new();
+            self.waveform_key = None;
+        }
+        if self.sync_doc.is_some() || !self.sync_near_cues.is_empty() {
+            self.sync_doc = None;
+            self.sync_doc_key = None;
+            self.sync_near_key = None;
+            self.sync_near_cues = Vec::new();
+        }
     }
 
     pub fn set_sync_audio_index(&mut self, idx: u32) {
@@ -1083,7 +1238,7 @@ impl AppState {
         }
         self.sync_audio_stream_index = idx;
         self.waveform = None;
-        self.waveform_lod.clear();
+        self.waveform_lod = Vec::new();
         self.waveform_key = None;
         self.waveform_loading_key = None;
         self.waveform_failed_key = None;
@@ -1102,11 +1257,12 @@ impl AppState {
         self.sync_doc_failed_key = None;
         self.sync_doc_error = None;
         self.sync_offset_ms = 0;
+        self.sync_offset_text = "0".to_string();
         self.sync_auto_proposal = None;
         self.sync_auto_error = None;
         self.sync_last_result = None;
         self.sync_near_key = None;
-        self.sync_near_cues.clear();
+        self.sync_near_cues = Vec::new();
         self.sync_auto_running = false;
     }
 
@@ -1524,9 +1680,11 @@ impl AppState {
         }
         let target_ms = self.preview_ms;
         if self.preview_tex_ms == target_ms && self.preview_tex_path.as_ref() == Some(&path) {
+            self.preview_last_scrub_at = None;
             return;
         }
         if self.preview_error_ms == Some(target_ms) {
+            self.preview_last_scrub_at = None;
             return;
         }
         if self.preview_scrubbing {
@@ -1537,6 +1695,7 @@ impl AppState {
         {
             return;
         }
+        self.preview_last_scrub_at = None;
         let Some(tools) = self.tools.clone() else {
             return;
         };
@@ -1874,7 +2033,8 @@ impl AppState {
             || self.sync_auto_running
             || self.sync_apply_running
             || self.preview_in_flight
-            || self.show_preview
+            || self.preview_scrubbing
+            || self.preview_last_scrub_at.is_some()
             || self.preview_audio_running
             || self.clip_exporting
             || self.jellyfin_busy
@@ -1886,9 +2046,6 @@ impl AppState {
         while let Ok(ev) = self.rx.try_recv() {
             received_any = true;
             match ev {
-                BgEvent::ToolsDetected(tools) => {
-                    self.tools = Some(tools);
-                }
                 BgEvent::FolderPicked(dir) => {
                     self.start_scan(dir);
                 }
@@ -1933,13 +2090,54 @@ impl AppState {
                         let profile = self.active_profile().clone();
                         self.current_folder = Some(root);
                         let previous_active = self.active_file_path.clone();
-                        self.entries = files
+                        let mut mapped: Vec<FileEntry> = files
                             .into_iter()
                             .map(|media| {
                                 let report = evaluate_directplay(&media, &profile);
                                 FileEntry { media, report }
                             })
                             .collect();
+                        // Keep unreadable files in the list with their error instead of
+                        // silently dropping them from the folder.
+                        for (path, err) in &errors {
+                            let file_name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                            let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                            let media = MediaFile {
+                                path: path.clone(),
+                                file_name,
+                                size_bytes,
+                                mtime_secs: 0,
+                                container: ContainerKind::from_extension(ext),
+                                duration_ms: None,
+                                title: None,
+                                video_tracks: Vec::new(),
+                                audio_tracks: Vec::new(),
+                                subtitle_tracks: Vec::new(),
+                                attachments: Vec::new(),
+                                external_subtitles: Vec::new(),
+                                chapter_count: None,
+                                attachment_count: None,
+                                parser_source: ParserSource::FfprobeFallback,
+                                parse_warning: Some(err.clone()),
+                            };
+                            let report = DirectPlayReport {
+                                profile_id: profile.id.clone(),
+                                profile_name: profile.name.clone(),
+                                status: CompatStatus::Unknown,
+                                reasons: vec![CompatReason {
+                                    severity: CompatStatus::Unknown,
+                                    category: ReasonCategory::Container,
+                                    message: format!("No se pudo leer el archivo: {err}"),
+                                }],
+                            };
+                            mapped.push(FileEntry { media, report });
+                        }
+                        mapped.sort_by(|a, b| a.media.path.cmp(&b.media.path));
+                        self.entries = mapped;
                         self.scan_errors = errors;
                         self.scan_cache_hits = cache_hits;
                         self.scan_elapsed_ms = Some(elapsed_ms);
@@ -1995,9 +2193,15 @@ impl AppState {
                     total,
                     file_name,
                     fraction,
+                    file_fraction,
                     stage,
                 } => {
                     self.remux_progress_frac = fraction;
+                    self.remux_current_file = file_name.clone();
+                    self.remux_current_fraction = file_fraction;
+                    self.remux_current_index = index;
+                    self.remux_total = total;
+                    self.remux_stage = stage.clone();
                     self.remux_progress_text = format!("[{index}/{total}] {file_name} — {stage}");
                 }
                 BgEvent::RemuxFileOutcome(outcome) => {
@@ -2020,8 +2224,15 @@ impl AppState {
                     self.remux_progress_text = if cancelled {
                         format!("Cancelado ({ok} completados, originales intactos)")
                     } else {
-                        format!("Lote finalizado: {ok} OK, {fail} errores")
+                        format!(
+                            "Lote terminado: {}, {}",
+                            crate::ui::count_of(ok, "correcto", "correctos"),
+                            crate::ui::count_of(fail, "fallo", "fallos")
+                        )
                     };
+                    self.remux_current_file.clear();
+                    self.remux_current_fraction = 0.0;
+                    self.remux_stage.clear();
                     self.toast_message = Some((self.remux_progress_text.clone(), fail > 0));
                     if !cancelled && ok > 0 {
                         self.maybe_trigger_jellyfin_after_batch();
@@ -2132,6 +2343,7 @@ impl AppState {
                             self.sync_last_result = Some((msg.clone(), false));
                             self.toast_message = Some((msg, false));
                             self.sync_offset_ms = 0;
+                            self.sync_offset_text = "0".to_string();
                             self.sync_auto_proposal = None;
                             self.sync_doc = None;
                             self.sync_doc_key = None;
@@ -2260,7 +2472,8 @@ fn status_rank(status: CompatStatus) -> u8 {
     match status {
         CompatStatus::DirectPlay => 0,
         CompatStatus::DirectStream => 1,
-        CompatStatus::Transcode => 2,
+        CompatStatus::Unknown => 2,
+        CompatStatus::Transcode => 3,
     }
 }
 
@@ -2312,5 +2525,101 @@ mod tests {
             prev = level.len();
         }
         assert!(build_waveform_lod(&[0.5, 0.25]).is_empty());
+    }
+
+    #[test]
+    fn starting_rule_keeps_everything_and_unticking_removes_only_that_language() {
+        let rule = BatchRule::default();
+        let mut draft = RuleFormDraft::from_rule(&rule);
+        assert!(draft.keeps_audio_lang("eng") && draft.keeps_subs_lang("und"));
+
+        draft.set_keep_audio_lang("rus", false);
+        assert!(!draft.keeps_audio_lang("rus"));
+        assert!(draft.keeps_audio_lang("eng"));
+        let next = draft.to_rule(&rule);
+        assert_eq!(next.remove_audio_languages, vec!["rus".to_string()]);
+        assert!(next.keep_audio_languages.is_empty());
+
+        draft.set_keep_audio_lang("rus", true);
+        assert!(draft.keeps_audio_lang("rus"));
+        assert!(draft.to_rule(&rule).remove_audio_languages.is_empty());
+    }
+
+    #[test]
+    fn unticking_the_last_kept_language_does_not_turn_into_keep_everything() {
+        let rule = BatchRule {
+            keep_subtitle_languages: vec!["spa".into()],
+            drop_unmatched_subtitles: true,
+            ..BatchRule::default()
+        };
+        let mut draft = RuleFormDraft::from_rule(&rule);
+        draft.set_keep_subs_lang("spa", false);
+        assert!(!draft.keeps_subs_lang("spa"));
+        assert!(!draft.keeps_subs_lang("eng"));
+    }
+
+    #[test]
+    fn extra_language_remaps_survive_the_form() {
+        let rule = BatchRule {
+            remap_languages: BTreeMap::from([
+                ("mis".into(), "spa".into()),
+                ("und".into(), "glg".into()),
+            ]),
+            ..BatchRule::default()
+        };
+        let draft = RuleFormDraft::from_rule(&rule);
+        assert_eq!(draft.to_rule(&rule).remap_languages, rule.remap_languages);
+    }
+
+    #[test]
+    fn language_checklist_writes_to_rule_and_keeps_absent_languages() {
+        // Languages from a loaded rule that the current folder does not contain.
+        let rule = BatchRule {
+            keep_audio_languages: vec!["jpn".into(), "rus".into()],
+            keep_subtitle_languages: vec!["spa".into(), "ukr".into()],
+            drop_unmatched_audio: true,
+            drop_unmatched_subtitles: true,
+            default_audio_language: Some("jpn".into()),
+            ..BatchRule::default()
+        };
+
+        let mut draft = RuleFormDraft::from_rule(&rule);
+        // Ticking a language found in the files must not drop "rus".
+        draft.set_keep_audio_lang("spa", true);
+        // Unticking a language removes only that language.
+        draft.set_keep_subs_lang("spa", false);
+        // Adding a new subtitle language keeps the absent "ukr".
+        draft.set_keep_subs_lang("eng", true);
+        let next = draft.to_rule(&rule);
+
+        assert_eq!(
+            next.keep_audio_languages,
+            vec!["jpn".to_string(), "rus".to_string(), "spa".to_string()]
+        );
+        assert_eq!(
+            next.keep_subtitle_languages,
+            vec!["ukr".to_string(), "eng".to_string()]
+        );
+        assert_eq!(next.default_audio_language.as_deref(), Some("jpn"));
+
+        // Ticking an existing language twice does not duplicate it.
+        draft.set_keep_audio_lang("spa", true);
+        draft.set_keep_audio_lang("es", true);
+        let next = draft.to_rule(&rule);
+        assert_eq!(
+            next.keep_audio_languages,
+            vec!["jpn".to_string(), "rus".to_string(), "spa".to_string()]
+        );
+
+        // A subset of the rule survives editing controls unrelated to the list.
+        draft.default_audio_lang = "spa".into();
+        draft.keep_backup = false;
+        let next = draft.to_rule(&rule);
+        assert_eq!(
+            next.keep_audio_languages,
+            vec!["jpn".to_string(), "rus".to_string(), "spa".to_string()]
+        );
+        assert_eq!(next.default_audio_language.as_deref(), Some("spa"));
+        assert!(!next.keep_backup);
     }
 }

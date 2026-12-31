@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -50,7 +50,22 @@ pub fn save_jellyfin_config(cfg: &JellyfinConfig) -> Result<(), String> {
     }
     let text = toml::to_string_pretty(cfg)
         .map_err(|e| format!("No se pudo serializar la configuración de Jellyfin: {e}"))?;
-    fs::write(&path, text).map_err(|e| format!("No se pudo escribir {}: {e}", path.display()))
+    write_private(&path, &text).map_err(|e| format!("No se pudo escribir {}: {e}", path.display()))
+}
+
+/// The file holds an administrator key, so only its owner may read it.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        if path.exists() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 pub fn jellyfin_config_path() -> Option<PathBuf> {
@@ -59,48 +74,79 @@ pub fn jellyfin_config_path() -> Option<PathBuf> {
 
 /// Query the Jellyfin server info to verify connectivity and credentials.
 ///
-/// Tries `GET /System/Info/Public` first, then `GET /System/Info` with the API token.
+/// With an API key it asks `GET /System/Info`, which only answers when the key is valid.
+/// Without one it can only check that the server is reachable (`GET /System/Info/Public`).
 pub fn test_connection(cfg: &JellyfinConfig) -> Result<String, String> {
     let base = validate_base_url(cfg)?;
-    let (mut status, mut body) = http_request(&base, "GET", "/System/Info/Public", &cfg.api_key)?;
-    if !(200..300).contains(&status) && !cfg.api_key.trim().is_empty() {
-        let (s2, b2) = http_request(&base, "GET", "/System/Info", &cfg.api_key)?;
-        status = s2;
-        body = b2;
-    }
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "Jellyfin respondió HTTP {status}{}",
-            error_suffix(&body)
-        ));
-    }
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+    let has_key = !cfg.api_key.trim().is_empty();
+    let endpoint = if has_key {
+        "/System/Info"
+    } else {
+        "/System/Info/Public"
+    };
+    let (status, body) = http_request(&base, "GET", endpoint, &cfg.api_key)?;
+    check_status(status, &body)?;
+    let server = describe_server(&body);
+    Ok(if has_key {
+        format!("{server}: API key válida.")
+    } else {
+        format!("{server} responde. Falta la API key para poder actualizar la biblioteca.")
+    })
+}
+
+fn describe_server(body: &str) -> String {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
         let name = json.get("ServerName").and_then(|v| v.as_str());
         let version = json.get("Version").and_then(|v| v.as_str());
         match (name, version) {
-            (Some(n), Some(v)) => return Ok(format!("Jellyfin '{n}' v{v}")),
-            (Some(n), None) => return Ok(format!("Jellyfin '{n}'")),
-            (None, Some(v)) => return Ok(format!("Jellyfin v{v}")),
+            (Some(n), Some(v)) => return format!("Jellyfin '{n}' v{v}"),
+            (Some(n), None) => return format!("Jellyfin '{n}'"),
+            (None, Some(v)) => return format!("Jellyfin v{v}"),
             _ => {}
         }
     }
-    Ok(format!("Jellyfin responde correctamente (HTTP {status})"))
+    "Jellyfin".to_string()
+}
+
+fn check_status(status: u16, body: &str) -> Result<(), String> {
+    match status {
+        200..=299 => Ok(()),
+        401 => Err(
+            "Jellyfin no acepta la API key (HTTP 401). Crea una en Panel de control, Claves API."
+                .to_string(),
+        ),
+        403 => Err("La API key no tiene permiso de administrador (HTTP 403).".to_string()),
+        _ => Err(format!(
+            "Jellyfin respondió HTTP {status}{}",
+            error_suffix(body)
+        )),
+    }
+}
+
+/// Jellyfin 12 rejects the old `X-Emby-Token` header; this form works on old and new servers.
+fn auth_header(api_key: &str) -> Option<String> {
+    let key: String = api_key
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .collect();
+    (!key.is_empty()).then(|| format!("Authorization: MediaBrowser Token=\"{key}\""))
 }
 
 /// Trigger a Jellyfin library refresh (or a single item refresh when `library_id` is set).
 pub fn trigger_library_refresh(cfg: &JellyfinConfig) -> Result<String, String> {
     let base = validate_base_url(cfg)?;
     let (endpoint, is_item) = match cfg.library_id.as_deref().map(str::trim) {
-        Some(id) if !id.is_empty() => (format!("/Items/{id}/Refresh?Recursive=true"), true),
+        Some(id) if !id.is_empty() => (
+            format!(
+                "/Items/{id}/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default"
+            ),
+            true,
+        ),
         _ => ("/Library/Refresh".to_string(), false),
     };
     let (status, body) = http_request(&base, "POST", &endpoint, &cfg.api_key)?;
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "Jellyfin rechazó la actualización (HTTP {status}){}",
-            error_suffix(&body)
-        ));
-    }
+    check_status(status, &body)?;
     Ok(if is_item {
         "Actualización de elemento enviada a Jellyfin.".to_string()
     } else {
@@ -191,8 +237,9 @@ fn http_over_tcp(
     let mut request = format!(
         "{method} {target} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/json\r\nConnection: close\r\n"
     );
-    if !api_key.trim().is_empty() {
-        request.push_str(&format!("X-Emby-Token: {}\r\n", api_key.trim()));
+    if let Some(header) = auth_header(api_key) {
+        request.push_str(&header);
+        request.push_str("\r\n");
     }
     if method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("PUT") {
         request.push_str("Content-Length: 0\r\n");
@@ -242,12 +289,18 @@ fn https_via_curl(url: &str, method: &str, api_key: &str) -> Result<(u16, String
         "-w",
         "\n%{http_code}",
     ]);
-    if !api_key.trim().is_empty() {
-        cmd.args(["-H", &format!("X-Emby-Token: {}", api_key.trim())]);
-    }
-    cmd.args(["-H", "Accept: application/json"]);
-    cmd.arg(url);
-    let output = match cmd.output() {
+    // The key goes through stdin so other users cannot read it in the process list.
+    cmd.args(["-H", "Accept: application/json", "-H", "@-"]);
+    cmd.arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = match cmd.spawn().and_then(|mut child| {
+        if let (Some(mut stdin), Some(header)) = (child.stdin.take(), auth_header(api_key)) {
+            let _ = stdin.write_all(header.as_bytes());
+        }
+        child.wait_with_output()
+    }) {
         Ok(o) => o,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(
@@ -369,8 +422,9 @@ mod tests {
         assert!(msg.contains("TestJelly"));
         assert!(msg.contains("10.9.0"));
         let req = handle.join().unwrap();
-        assert!(req.starts_with("GET /System/Info/Public HTTP/1.1"));
-        assert!(req.contains("X-Emby-Token: secret-token"));
+        assert!(req.starts_with("GET /System/Info HTTP/1.1"));
+        assert!(req.contains("Authorization: MediaBrowser Token=\"secret-token\"\r\n"));
+        assert!(!req.contains("X-Emby-Token"));
     }
 
     #[test]
@@ -396,6 +450,44 @@ mod tests {
         let msg = trigger_library_refresh(&cfg).unwrap();
         assert!(msg.contains("elemento"));
         let req = handle.join().unwrap();
-        assert!(req.starts_with("POST /Items/abc123/Refresh?Recursive=true HTTP/1.1"));
+        assert!(req.starts_with("POST /Items/abc123/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default HTTP/1.1"));
+    }
+
+    #[test]
+    fn wrong_key_is_reported_and_not_accepted() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let cfg = JellyfinConfig {
+            enabled: true,
+            base_url: format!("http://{addr}"),
+            api_key: "wrong".to_string(),
+            library_id: None,
+        };
+        assert!(test_connection(&cfg).unwrap_err().contains("401"));
+        handle.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("muxdesk_jf_{}.toml", std::process::id()));
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, "new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_file(&path).unwrap();
     }
 }

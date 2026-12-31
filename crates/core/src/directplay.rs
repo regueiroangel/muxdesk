@@ -1,5 +1,6 @@
-use crate::model::{MediaFile, format_channels};
+use crate::model::{ChromaFormat, MediaFile, format_channels, language_name};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -8,6 +9,7 @@ use std::path::Path;
 pub enum CompatStatus {
     DirectPlay,
     DirectStream,
+    Unknown,
     Transcode,
 }
 
@@ -16,6 +18,7 @@ impl CompatStatus {
         match self {
             Self::DirectPlay => "🟢",
             Self::DirectStream => "🟡",
+            Self::Unknown => "⚪",
             Self::Transcode => "🔴",
         }
     }
@@ -24,6 +27,7 @@ impl CompatStatus {
         match self {
             Self::DirectPlay => "DirectPlay",
             Self::DirectStream => "Remux / Audio",
+            Self::Unknown => "Sin verificar",
             Self::Transcode => "Transcode",
         }
     }
@@ -54,6 +58,22 @@ pub struct DirectPlayReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoCodecLimit {
+    pub max_bit_depth: u8,
+    #[serde(default = "all_chroma_formats")]
+    pub chroma_formats: Vec<ChromaFormat>,
+}
+
+fn all_chroma_formats() -> Vec<ChromaFormat> {
+    vec![
+        ChromaFormat::Monochrome,
+        ChromaFormat::Yuv420,
+        ChromaFormat::Yuv422,
+        ChromaFormat::Yuv444,
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectPlayProfile {
     pub id: String,
     pub name: String,
@@ -62,6 +82,10 @@ pub struct DirectPlayProfile {
     pub containers: Vec<String>,
     pub video_codecs: Vec<String>,
     pub max_video_bit_depth: u8,
+    /// Optional per-codec limits. Legacy custom profiles without this map fall
+    /// back to `max_video_bit_depth` and consumer-safe chroma defaults.
+    #[serde(default)]
+    pub video_codec_limits: BTreeMap<String, VideoCodecLimit>,
     pub allow_hdr: bool,
     pub audio_codecs: Vec<String>,
     pub max_audio_channels: u8,
@@ -87,6 +111,31 @@ impl DirectPlayProfile {
             .any(|c| c.eq_ignore_ascii_case(codec))
     }
 
+    pub fn video_codec_limit(&self, codec: &str) -> Option<&VideoCodecLimit> {
+        self.video_codec_limits
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(codec))
+            .map(|(_, limit)| limit)
+    }
+
+    pub fn max_video_bit_depth_for(&self, codec: &str) -> u8 {
+        self.video_codec_limit(codec)
+            .map(|limit| limit.max_bit_depth)
+            .unwrap_or(self.max_video_bit_depth)
+    }
+
+    pub fn supports_video_chroma(&self, codec: &str, chroma: ChromaFormat) -> bool {
+        if let Some(limit) = self.video_codec_limit(codec) {
+            return limit.chroma_formats.contains(&chroma);
+        }
+        // Legacy custom profiles: H.264/HEVC consumer decoders only do 4:2:0.
+        if codec.eq_ignore_ascii_case("h264") || codec.eq_ignore_ascii_case("hevc") {
+            chroma == ChromaFormat::Yuv420
+        } else {
+            true
+        }
+    }
+
     pub fn supports_audio_codec(&self, codec: &str) -> bool {
         self.audio_codecs
             .iter()
@@ -100,15 +149,34 @@ impl DirectPlayProfile {
     }
 }
 
+fn codec_limit(max_bit_depth: u8, chroma_formats: Vec<ChromaFormat>) -> VideoCodecLimit {
+    VideoCodecLimit {
+        max_bit_depth,
+        chroma_formats,
+    }
+}
+
+fn c420() -> Vec<ChromaFormat> {
+    vec![ChromaFormat::Yuv420]
+}
+
+fn limits(entries: &[(&str, u8)]) -> BTreeMap<String, VideoCodecLimit> {
+    entries
+        .iter()
+        .map(|(codec, depth)| ((*codec).to_string(), codec_limit(*depth, c420())))
+        .collect()
+}
+
 pub fn builtin_profiles() -> Vec<DirectPlayProfile> {
     vec![
         DirectPlayProfile {
             id: "chrome_web".to_string(),
             name: "Chrome Web".to_string(),
-            description: "Navegador Chromium/Chrome: MP4/WebM, H.264/VP9/AV1 8-bit, audio estéreo AAC/Opus/MP3.".to_string(),
+            description: "Navegador Chromium/Chrome: MP4/WebM, H.264/VP9/AV1 8-bit 4:2:0, audio estéreo AAC/Opus/MP3.".to_string(),
             containers: svec(&["mp4", "m4v", "webm"]),
             video_codecs: svec(&["h264", "vp9", "vp8", "av1"]),
             max_video_bit_depth: 8,
+            video_codec_limits: limits(&[("h264", 8), ("vp9", 8), ("vp8", 8), ("av1", 8)]),
             allow_hdr: false,
             audio_codecs: svec(&["aac", "opus", "mp3", "flac", "vorbis"]),
             max_audio_channels: 2,
@@ -118,10 +186,11 @@ pub fn builtin_profiles() -> Vec<DirectPlayProfile> {
         DirectPlayProfile {
             id: "iphone_safari".to_string(),
             name: "iPhone / Safari".to_string(),
-            description: "iOS / Safari nativo: MP4/MOV, H.264 y HEVC hasta 10-bit HDR, audio AAC/AC3/EAC3 5.1.".to_string(),
+            description: "iOS / Safari nativo: MP4/MOV, H.264 8-bit y HEVC hasta 10-bit HDR 4:2:0, audio AAC/AC3/EAC3 5.1.".to_string(),
             containers: svec(&["mp4", "m4v", "mov"]),
             video_codecs: svec(&["h264", "hevc"]),
             max_video_bit_depth: 10,
+            video_codec_limits: limits(&[("h264", 8), ("hevc", 10)]),
             allow_hdr: true,
             audio_codecs: svec(&["aac", "ac3", "eac3", "mp3", "flac"]),
             max_audio_channels: 6,
@@ -131,10 +200,11 @@ pub fn builtin_profiles() -> Vec<DirectPlayProfile> {
         DirectPlayProfile {
             id: "generic_tv".to_string(),
             name: "TV Genérica".to_string(),
-            description: "Smart TV estándar (DLNA / Jellyfin TV): MKV/MP4, H.264/HEVC 10-bit, audio hasta 5.1 (sin TrueHD 7.1 ni burn-in PGS).".to_string(),
+            description: "Smart TV estándar (DLNA / Jellyfin TV): MKV/MP4, H.264 8-bit y HEVC 10-bit 4:2:0, audio hasta 5.1 (sin TrueHD 7.1 ni burn-in PGS).".to_string(),
             containers: svec(&["mkv", "mp4", "m4v", "ts"]),
             video_codecs: svec(&["h264", "hevc", "mpeg4", "vp9"]),
             max_video_bit_depth: 10,
+            video_codec_limits: limits(&[("h264", 8), ("hevc", 10), ("mpeg4", 8), ("vp9", 10)]),
             allow_hdr: true,
             audio_codecs: svec(&["aac", "ac3", "eac3", "dts", "mp3", "flac", "opus"]),
             max_audio_channels: 6,
@@ -144,10 +214,11 @@ pub fn builtin_profiles() -> Vec<DirectPlayProfile> {
         DirectPlayProfile {
             id: "vaapi_modest".to_string(),
             name: "Servidor CPU Modesta / H.264 VAAPI".to_string(),
-            description: "Hardware antiguo con VAAPI solo H.264 8-bit: detecta HEVC 10-bit sin HW decode, TrueHD 7.1 y subtítulos PGS/VobSub que fuerzan burn-in por CPU.".to_string(),
+            description: "Hardware antiguo con VAAPI solo H.264 8-bit 4:2:0: detecta HEVC 10-bit sin HW decode, TrueHD 7.1 y subtítulos PGS/VobSub que fuerzan burn-in por CPU.".to_string(),
             containers: svec(&["mkv", "mp4", "m4v", "webm"]),
             video_codecs: svec(&["h264", "mpeg4", "vp8"]),
             max_video_bit_depth: 8,
+            video_codec_limits: limits(&[("h264", 8), ("mpeg4", 8), ("vp8", 8)]),
             allow_hdr: false,
             audio_codecs: svec(&["aac", "ac3", "eac3", "opus", "mp3", "flac", "vorbis"]),
             max_audio_channels: 6,
@@ -206,9 +277,9 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
             CompatStatus::DirectStream,
             ReasonCategory::Container,
             format!(
-                "Contenedor {} no soportado directamente → requiere remux ligero a {}",
+                "El formato {} no se abre directamente. Basta con pasarlo a {}, sin recodificar.",
                 media.container.as_str().to_ascii_uppercase(),
-                profile.containers.join("/").to_ascii_uppercase()
+                profile.containers.join(" o ").to_ascii_uppercase()
             ),
         );
     }
@@ -216,37 +287,65 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
     // 2. Video check (primary video track)
     if let Some(video) = media.video_tracks.first() {
         let codec_ok = profile.supports_video_codec(&video.codec);
-        let depth_exceeded = video
-            .bit_depth
-            .is_some_and(|bd| bd > profile.max_video_bit_depth);
+        let max_depth = profile.max_video_bit_depth_for(&video.codec);
+        let depth_exceeded = video.bit_depth.is_some_and(|bd| bd > max_depth);
         let hdr_blocked = video.hdr && !profile.allow_hdr;
 
         if !codec_ok {
             let depth_tag = video
                 .bit_depth
                 .filter(|&d| d > 8)
-                .map(|d| format!(" {d}-bit"))
+                .map(|d| format!(" de {d} bits"))
                 .unwrap_or_default();
             bump(
                 CompatStatus::Transcode,
                 ReasonCategory::Video,
                 format!(
-                    "Vídeo {}{} sin soporte DirectPlay/HW decode en '{}' → obliga a transcodificar vídeo",
+                    "Este perfil no admite vídeo {}{}. El servidor tendrá que recodificarlo.",
                     video.codec.to_ascii_uppercase(),
-                    depth_tag,
-                    profile.name
+                    depth_tag
                 ),
             );
         } else {
-            if depth_exceeded {
-                let bd = video.bit_depth.unwrap_or(10);
+            let mut missing = Vec::new();
+            if video.bit_depth.is_none() {
+                missing.push("los bits por color");
+            }
+            if video.chroma.is_none() {
+                missing.push("el formato de color");
+            }
+            if !missing.is_empty() {
+                bump(
+                    CompatStatus::Unknown,
+                    ReasonCategory::Video,
+                    format!(
+                        "El archivo no declara {1} del vídeo {0}. No se puede asegurar que se reproduzca directamente.",
+                        video.codec.to_ascii_uppercase(),
+                        missing.join(" y ")
+                    ),
+                );
+            }
+            if let Some(chroma) = video.chroma
+                && !profile.supports_video_chroma(&video.codec, chroma)
+            {
                 bump(
                     CompatStatus::Transcode,
                     ReasonCategory::Video,
                     format!(
-                        "Vídeo {} {bd}-bit supera el máximo del perfil ({}-bit) → sin HW decode, requiere transcode",
+                        "Este perfil no admite vídeo {} con color {}. El servidor tendrá que recodificarlo.",
                         video.codec.to_ascii_uppercase(),
-                        profile.max_video_bit_depth
+                        chroma.label()
+                    ),
+                );
+            }
+            if depth_exceeded {
+                let bd = video.bit_depth.unwrap_or(0);
+                bump(
+                    CompatStatus::Transcode,
+                    ReasonCategory::Video,
+                    format!(
+                        "El vídeo {} es de {bd} bits y este perfil llega a {max_depth}. El servidor tendrá que recodificarlo.",
+                        video.codec.to_ascii_uppercase()
                     ),
                 );
             }
@@ -255,13 +354,21 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
                     CompatStatus::Transcode,
                     ReasonCategory::Video,
                     format!(
-                        "Vídeo {} HDR no soportado por '{}' → requiere tone-mapping/transcode",
-                        video.codec.to_ascii_uppercase(),
-                        profile.name
+                        "Este perfil no admite HDR. El servidor tendrá que recodificar el vídeo {} y adaptar el color.",
+                        video.codec.to_ascii_uppercase()
                     ),
                 );
             }
         }
+    }
+
+    // Damaged or unreadable files have no tracks to judge.
+    if media.video_tracks.is_empty() {
+        bump(
+            CompatStatus::Unknown,
+            ReasonCategory::Video,
+            "No se ha podido leer ninguna pista de vídeo.".to_string(),
+        );
     }
 
     // 3. Audio check (focus on default track or first track, and note fallback tracks)
@@ -286,30 +393,30 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
             let max_ch_str = format_channels(profile.max_audio_channels);
             let mut detail = if !codec_ok && !ch_ok {
                 format!(
-                    "Audio {} {} ({}) no soportado → transcode + downmix a {}",
+                    "Este perfil no admite audio {} {} ({}). Se convertirá solo el audio, a {}.",
                     primary.codec.to_ascii_uppercase(),
                     ch_str,
-                    primary.language,
+                    language_name(&primary.language),
                     max_ch_str
                 )
             } else if !codec_ok {
                 format!(
-                    "Audio {} {} ({}) no soportado → transcode de audio",
+                    "Este perfil no admite audio {} {} ({}). Se convertirá solo el audio.",
                     primary.codec.to_ascii_uppercase(),
                     ch_str,
-                    primary.language
+                    language_name(&primary.language)
                 )
             } else {
                 format!(
-                    "Audio {} {} ({}) → downmix a máx. {}",
+                    "El audio {} {} ({}) tiene más canales de los que admite este perfil. Se mezclará a {}.",
                     primary.codec.to_ascii_uppercase(),
                     ch_str,
-                    primary.language,
+                    language_name(&primary.language),
                     max_ch_str
                 )
             };
             if any_compatible {
-                detail.push_str(" (hay otra pista de audio compatible)");
+                detail.push_str(" Hay otra pista de audio compatible.");
             }
             bump(CompatStatus::DirectStream, ReasonCategory::Audio, detail);
         }
@@ -327,9 +434,9 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
                     CompatStatus::Transcode,
                     ReasonCategory::Subtitle,
                     format!(
-                        "Subtítulo {} ({}) obliga a quemar vídeo con la CPU (burn-in)",
+                        "El subtítulo {} ({}) es de imagen. Mostrarlo obliga a recodificar el vídeo.",
                         sub.codec.to_ascii_uppercase(),
-                        sub.language
+                        language_name(&sub.language)
                     ),
                 );
             } else {
@@ -337,9 +444,9 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
                     CompatStatus::DirectStream,
                     ReasonCategory::Subtitle,
                     format!(
-                        "Subtítulo bitmap {} ({}) presente: si se selecciona forzará burn-in por CPU",
+                        "El subtítulo {} ({}) es de imagen. Si lo activas, habrá que recodificar el vídeo.",
                         sub.codec.to_ascii_uppercase(),
-                        sub.language
+                        language_name(&sub.language)
                     ),
                 );
             }
@@ -351,10 +458,9 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
                 CompatStatus::DirectStream,
                 ReasonCategory::Subtitle,
                 format!(
-                    "Subtítulo {} ({}) requiere conversión ligera de texto para '{}'",
+                    "El subtítulo {} ({}) se convertirá a un formato de texto compatible.",
                     sub.codec.to_ascii_uppercase(),
-                    sub.language,
-                    profile.name
+                    language_name(&sub.language)
                 ),
             );
         }
