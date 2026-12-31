@@ -26,6 +26,8 @@ Remote server (nothing extra to install, muxdesk is already there):
 }
 ```
 
+Install `muxdesk` in `/usr/local/bin` on the server (or pass its full path, such as `~/.local/bin/muxdesk`), since non-interactive SSH shells do not include `~/.local/bin` in `PATH`.
+
 Where the snippet goes:
 
 - **Claude Desktop:** the snippet above in `claude_desktop_config.json` (Settings, Developer, Edit Config).

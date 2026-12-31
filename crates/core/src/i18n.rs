@@ -55,8 +55,16 @@ pub fn lang() -> Lang {
         1 => Lang::Es,
         _ => {
             let detected = detect();
-            set_lang(detected);
-            detected
+            match CURRENT.compare_exchange(
+                UNSET,
+                detected as u8,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => detected,
+                Err(0) => Lang::En,
+                Err(_) => Lang::Es,
+            }
         }
     }
 }
