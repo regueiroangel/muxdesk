@@ -1,12 +1,13 @@
 use crate::tools::ToolAvailability;
+use crate::{tr, ts};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Maximum total bitrate budget for the Discord preset (~9.2 MiB target, safely under 10 MB).
 const DISCORD_TARGET_BYTES: f64 = 9.2 * 1024.0 * 1024.0;
@@ -28,7 +29,7 @@ pub enum ClipPreset {
 impl ClipPreset {
     pub fn label(self) -> &'static str {
         match self {
-            Self::LosslessCopy => "Copia sin pérdida",
+            Self::LosslessCopy => ts!("Copia sin pérdida", "Lossless copy"),
             Self::Discord10Mb => "Discord (<10 MB)",
             Self::Shorts9x16 => "Shorts 9:16",
             Self::H264VaapiSafe => "H.264 compatible",
@@ -261,7 +262,11 @@ pub fn export_clip(
         return fail(
             String::new(),
             String::new(),
-            "El rango del clip es inválido: end_ms debe ser mayor que start_ms.".to_string(),
+            ts!(
+                "El rango del clip es inválido: end_ms debe ser mayor que start_ms.",
+                "Invalid clip range: the end must come after the start."
+            )
+            .to_string(),
             false,
         );
     }
@@ -269,7 +274,11 @@ pub fn export_clip(
         return fail(
             String::new(),
             String::new(),
-            "ffmpeg no está disponible en el sistema.".to_string(),
+            ts!(
+                "ffmpeg no está disponible en el sistema.",
+                "ffmpeg is not available on this system."
+            )
+            .to_string(),
             false,
         );
     }
@@ -277,9 +286,34 @@ pub fn export_clip(
         return fail(
             String::new(),
             String::new(),
-            format!(
+            tr!(
                 "el vídeo de origen no existe: {}",
+                "source video does not exist: {}",
                 req.source_path.display()
+            ),
+            false,
+        );
+    }
+    if req.output_path == req.source_path {
+        return fail(
+            String::new(),
+            String::new(),
+            ts!(
+                "la ruta de salida del clip no puede ser el archivo de origen.",
+                "the clip output path cannot be the source file."
+            )
+            .to_string(),
+            false,
+        );
+    }
+    if req.output_path.exists() {
+        return fail(
+            String::new(),
+            String::new(),
+            tr!(
+                "el archivo de salida ya existe y no se sobrescribirá: {}",
+                "output file already exists and will not be overwritten: {}",
+                req.output_path.display()
             ),
             false,
         );
@@ -291,8 +325,9 @@ pub fn export_clip(
         return fail(
             String::new(),
             String::new(),
-            format!(
+            tr!(
                 "no se pudo crear el directorio destino {}: {e}",
+                "could not create output directory {}: {e}",
                 parent.display()
             ),
             false,
@@ -302,7 +337,11 @@ pub fn export_clip(
         return fail(
             String::new(),
             String::new(),
-            "Operación cancelada por el usuario.".to_string(),
+            ts!(
+                "Operación cancelada por el usuario.",
+                "Cancelled by the user."
+            )
+            .to_string(),
             true,
         );
     }
@@ -313,6 +352,17 @@ pub fn export_clip(
         .clone()
         .unwrap_or_else(|| PathBuf::from("ffmpeg"));
     let temp_output = build_clip_temp_path(&req.output_path);
+    let temp_dir = temp_output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let source_bytes = fs::metadata(&req.source_path).map(|m| m.len()).unwrap_or(0);
+    if let Err(space_err) = crate::remux::ensure_sufficient_free_space(
+        temp_dir,
+        crate::remux::estimated_temp_space(source_bytes),
+    ) {
+        return fail(String::new(), String::new(), space_err, false);
+    }
 
     let vaapi_requested = req.preset == ClipPreset::H264VaapiSafe
         && req.use_hw_if_available
@@ -323,7 +373,14 @@ pub fn export_clip(
     let mut command_preview = format!("{} {}", ffmpeg.display(), shell_preview(&args));
 
     if let Some(cb) = on_progress {
-        cb(0.0, &format!("Exportando clip ({})...", req.preset.label()));
+        cb(
+            0.0,
+            &tr!(
+                "Exportando clip ({})...",
+                "Exporting clip ({})...",
+                req.preset.label()
+            ),
+        );
     }
 
     let mut result = run_ffmpeg(
@@ -342,7 +399,11 @@ pub fn export_clip(
             return fail(
                 command_preview,
                 result.log,
-                "Operación cancelada por el usuario.".to_string(),
+                ts!(
+                    "Operación cancelada por el usuario.",
+                    "Cancelled by the user."
+                )
+                .to_string(),
                 true,
             );
         }
@@ -363,7 +424,11 @@ pub fn export_clip(
         return fail(
             command_preview,
             result.log,
-            "Operación cancelada por el usuario.".to_string(),
+            ts!(
+                "Operación cancelada por el usuario.",
+                "Cancelled by the user."
+            )
+            .to_string(),
             true,
         );
     }
@@ -372,12 +437,16 @@ pub fn export_clip(
         let _ = fs::remove_file(&temp_output);
         let detail = result.log.lines().last().unwrap_or("").trim().to_string();
         let message = if detail.is_empty() {
-            format!(
+            tr!(
                 "ffmpeg falló al exportar el clip (exit={:?}).",
+                "ffmpeg failed to export the clip (exit={:?}).",
                 result.exit_code
             )
         } else {
-            format!("ffmpeg falló al exportar el clip: {detail}")
+            tr!(
+                "ffmpeg falló al exportar el clip: {detail}",
+                "ffmpeg failed to export the clip: {detail}"
+            )
         };
         return fail(command_preview, result.log, message, false);
     }
@@ -390,7 +459,11 @@ pub fn export_clip(
             return fail(
                 command_preview,
                 result.log,
-                "El archivo de clip generado está vacío (0 bytes).".to_string(),
+                ts!(
+                    "El archivo de clip generado está vacío (0 bytes).",
+                    "The exported clip is empty (0 bytes)."
+                )
+                .to_string(),
                 false,
             );
         }
@@ -399,7 +472,10 @@ pub fn export_clip(
             return fail(
                 command_preview,
                 result.log,
-                format!("No se encontró el archivo temporal generado: {e}"),
+                tr!(
+                    "No se encontró el archivo temporal generado: {e}",
+                    "The temporary output file was not found: {e}"
+                ),
                 false,
             );
         }
@@ -410,40 +486,24 @@ pub fn export_clip(
         return fail(
             command_preview,
             result.log,
-            "Operación cancelada por el usuario.".to_string(),
+            ts!(
+                "Operación cancelada por el usuario.",
+                "Cancelled by the user."
+            )
+            .to_string(),
             true,
         );
     }
 
-    // Atomic rename within the same directory.
-    if let Err(e) = fs::rename(&temp_output, &req.output_path) {
-        // Fall back to replacing an existing destination explicitly only if needed.
-        if req.output_path.exists() {
-            let _ = fs::remove_file(&req.output_path);
-            if let Err(e2) = fs::rename(&temp_output, &req.output_path) {
-                let _ = fs::remove_file(&temp_output);
-                return fail(
-                    command_preview,
-                    result.log,
-                    format!("No se pudo mover el clip al destino final: {e2}"),
-                    false,
-                );
-            }
-        } else {
-            let _ = fs::remove_file(&temp_output);
-            return fail(
-                command_preview,
-                result.log,
-                format!("No se pudo mover el clip al destino final: {e}"),
-                false,
-            );
-        }
+    if let Err(publish_err) = publish_clip_output(&temp_output, &req.output_path) {
+        let _ = fs::remove_file(&temp_output);
+        return fail(command_preview, result.log, publish_err, false);
     }
 
     let size_bytes = fs::metadata(&req.output_path).map(|m| m.len()).unwrap_or(0);
 
     if let Some(cb) = on_progress {
-        cb(1.0, "Clip exportado");
+        cb(1.0, ts!("Clip exportado", "Clip exported"));
     }
 
     ClipOutcome {
@@ -474,7 +534,7 @@ fn run_ffmpeg(
     duration_ms: u64,
     _temp_output: &Path,
 ) -> RunResult {
-    let mut child = match Command::new(ffmpeg)
+    let mut child = match crate::tools::command(ffmpeg)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -487,7 +547,11 @@ fn run_ffmpeg(
                 succeeded: false,
                 cancelled: false,
                 exit_code: None,
-                log: format!("No se pudo lanzar {}: {e}", ffmpeg.display()),
+                log: tr!(
+                    "No se pudo lanzar {}: {e}",
+                    "Could not start {}: {e}",
+                    ffmpeg.display()
+                ),
             };
         }
     };
@@ -506,34 +570,54 @@ fn run_ffmpeg(
     });
 
     let duration_us = duration_ms.saturating_mul(1000).max(1);
-    let mut stdout_log = String::new();
-    let mut cancelled = false;
+    let (stdout_log, status, cancelled) = thread::scope(|scope| {
+        let stdout_handle = scope.spawn(move || {
+            let mut log = String::new();
+            if let Some(stream) = stdout {
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    if let Some(val) = line.strip_prefix("out_time_us=")
+                        && let Ok(us) = val.trim().parse::<u64>()
+                    {
+                        let frac = (us as f32 / duration_us as f32).clamp(0.0, 0.99);
+                        if let Some(cb) = on_progress {
+                            cb(
+                                frac,
+                                &tr!(
+                                    "Exportando {}%",
+                                    "Exporting {}%",
+                                    (frac * 100.0).round() as u32
+                                ),
+                            );
+                        }
+                    } else if !is_progress_key(&line) {
+                        log.push_str(&line);
+                        log.push('\n');
+                    }
+                }
+            }
+            log
+        });
 
-    if let Some(stream) = stdout {
-        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+        let mut cancelled = false;
+        let status = loop {
             if is_cancelled(cancel) {
                 cancelled = true;
                 let _ = child.kill();
-                break;
+                break child.wait();
             }
-            if let Some(val) = line.strip_prefix("out_time_us=")
-                && let Ok(us) = val.trim().parse::<u64>()
-            {
-                let frac = (us as f32 / duration_us as f32).clamp(0.0, 0.99);
-                if let Some(cb) = on_progress {
-                    cb(
-                        frac,
-                        &format!("Exportando {}%", (frac * 100.0).round() as u32),
-                    );
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(e);
                 }
-            } else if !is_progress_key(&line) {
-                stdout_log.push_str(&line);
-                stdout_log.push('\n');
             }
-        }
-    }
-
-    let status = child.wait();
+        };
+        let log = stdout_handle.join().unwrap_or_default();
+        (log, status, cancelled)
+    });
     let stderr_log = stderr_handle.join().unwrap_or_default();
     let full_log = format!("{stdout_log}{stderr_log}").trim().to_string();
 
@@ -569,6 +653,69 @@ fn is_progress_key(line: &str) -> bool {
         "progress=",
     ];
     KEYS.iter().any(|k| line.starts_with(k))
+}
+
+fn publish_clip_output(temp_output: &Path, output_path: &Path) -> Result<(), String> {
+    publish_clip_output_with(temp_output, output_path, |src, dst| fs::hard_link(src, dst))
+}
+
+fn publish_clip_output_with<F>(
+    temp_output: &Path,
+    output_path: &Path,
+    try_hard_link: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<()>,
+{
+    match try_hard_link(temp_output, output_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(temp_output);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(tr!(
+            "el archivo de salida ya existe y no se sobrescribirá: {}",
+            "output file already exists and will not be overwritten: {}",
+            output_path.display()
+        )),
+        Err(_) => publish_clip_output_copy(temp_output, output_path),
+    }
+}
+
+fn publish_clip_output_copy(temp_output: &Path, output_path: &Path) -> Result<(), String> {
+    let mut destination = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output_path)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                tr!(
+                    "el archivo de salida ya existe y no se sobrescribirá: {}",
+                    "output file already exists and will not be overwritten: {}",
+                    output_path.display()
+                )
+            } else {
+                tr!(
+                    "No se pudo crear el destino del clip sin sobrescribir: {e}",
+                    "Could not create the clip without overwriting: {e}"
+                )
+            }
+        })?;
+    let copy_result = (|| -> io::Result<()> {
+        let mut source = File::open(temp_output)?;
+        io::copy(&mut source, &mut destination)?;
+        destination.flush()?;
+        Ok(())
+    })();
+    drop(destination);
+    if let Err(e) = copy_result {
+        let _ = fs::remove_file(output_path);
+        return Err(tr!(
+            "No se pudo copiar el clip al destino sin usar hard links: {e}",
+            "Could not copy the clip to its destination: {e}"
+        ));
+    }
+    let _ = fs::remove_file(temp_output);
+    Ok(())
 }
 
 fn build_clip_temp_path(output_path: &Path) -> PathBuf {
@@ -680,5 +827,56 @@ mod tests {
         assert!(software.contains("libx264"));
         assert!(!software.contains("h264_vaapi"));
         assert!(software.contains("-movflags +faststart"));
+    }
+
+    fn publish_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muxdesk_clip_publish_{label}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn publish_falls_back_when_hard_links_are_unsupported() {
+        let dir = publish_test_dir("fallback");
+        let temp = dir.join("temp.mp4");
+        let output = dir.join("out.mp4");
+        fs::write(&temp, b"clip-bytes").unwrap();
+        let unsupported = |_: &Path, _: &Path| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "hard links unsupported in fake fs",
+            ))
+        };
+        publish_clip_output_with(&temp, &output, unsupported).expect("fallback publish");
+        assert_eq!(fs::read(&output).unwrap(), b"clip-bytes");
+        assert!(!temp.exists(), "temp must be cleaned after publish");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_fallback_refuses_existing_destination() {
+        let dir = publish_test_dir("existing");
+        let temp = dir.join("temp.mp4");
+        let output = dir.join("out.mp4");
+        fs::write(&temp, b"new-clip").unwrap();
+        fs::write(&output, b"existing").unwrap();
+        let unsupported = |_: &Path, _: &Path| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "hard links unsupported in fake fs",
+            ))
+        };
+        let err = publish_clip_output_with(&temp, &output, unsupported)
+            .expect_err("must not overwrite existing file");
+        assert!(!err.is_empty());
+        assert_eq!(fs::read(&output).unwrap(), b"existing");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

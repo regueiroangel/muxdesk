@@ -1,9 +1,15 @@
+// No console window behind the app on Windows release builds.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use muxdesk_core::ts;
 mod state;
 mod ui;
 
 use eframe::egui;
 use state::{AppState, RightTab};
 use std::path::PathBuf;
+use tokito_ui::components::Toaster;
+use tokito_ui::{components as c, theme};
 
 struct MuxdeskApp {
     state: AppState,
@@ -40,6 +46,7 @@ impl MuxdeskApp {
 
         // Keyboard shortcuts
         let typing = ctx.egui_wants_keyboard_input();
+        let space_blocked = ui::shortcut_blocks_preview(ctx);
         let open_folder = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
         let focus_search = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
         let refresh = ctx.input(|i| {
@@ -48,7 +55,8 @@ impl MuxdeskApp {
         let select_all = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A));
         let toggle_sync =
             ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::S));
-        let space = ctx.input(|i| i.key_pressed(egui::Key::Space) && !i.modifiers.command);
+        let space = ctx
+            .input(|i| i.key_pressed(egui::Key::Space) && !i.modifiers.command && !space_blocked);
         let key_i = ctx.input(|i| !i.modifiers.command && i.key_pressed(egui::Key::I));
         let key_o = ctx.input(|i| !i.modifiers.command && i.key_pressed(egui::Key::O));
         let arrow_up = ctx.input(|i| i.key_pressed(egui::Key::ArrowUp));
@@ -67,7 +75,7 @@ impl MuxdeskApp {
         if toggle_sync && !typing {
             self.state.show_sync_panel = !self.state.show_sync_panel;
         }
-        if space && !typing && self.state.active_entry().is_some() {
+        if space && self.state.active_entry().is_some() {
             self.state.toggle_preview();
         }
         if !typing && self.state.show_preview {
@@ -105,71 +113,161 @@ impl MuxdeskApp {
             }
         }
     }
+
     fn render_app_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui::begin_frame_data(&ctx);
+        let t = theme::tokens(&ctx);
+
+        if let Some((msg, is_err)) = self.state.toast_message.take() {
+            if is_err {
+                self.state.toasts.push_error(msg);
+            } else {
+                self.state.toasts.push_success(msg);
+            }
+        }
+
+        ui.painter().rect_filled(ui.max_rect(), 0.0, ui::ROOM);
         ui::topbar::show_topbar(ui, &mut self.state);
 
-        // Collapsible bottom waveform + subtitle sync panel (spans full width under topbar)
-        if self.state.show_sync_panel {
-            egui::Panel::bottom("muxdesk_sync_panel")
-                .resizable(true)
-                .default_size(368.0)
-                .min_size(220.0)
-                .max_size(640.0)
+        // Filter tabs with live counts and the ffmpeg-only banner.
+        let ffmpeg_missing = self
+            .state
+            .tools
+            .as_ref()
+            .is_some_and(|tools| !tools.ffmpeg.available);
+        let has_files = !self.state.entries.is_empty();
+        // In a short window the subtitle panel needs the overview's space.
+        let short_sync = self.state.show_sync_panel && ctx.content_rect().height() < 700.0;
+        let show_overview = has_files && !short_sync;
+        if show_overview || ffmpeg_missing {
+            egui::Panel::top("muxdesk_filters")
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 0,
+                    bottom: 10,
+                }))
                 .show(ui, |ui| {
-                    ui::waveform_sync::show_sync_panel(ui, &mut self.state);
+                    if show_overview {
+                        ui::table::show_overview(ui, &mut self.state);
+                    }
+                    if ffmpeg_missing {
+                        ui.add_space(6.0);
+                        ui::table::show_ffmpeg_banner(ui, &self.state);
+                    }
                 });
         }
 
-        // Right side panel: Inspector, Batch Rule Editor & Clips/Jellyfin
-        egui::Panel::right("muxdesk_right_panel")
-            .resizable(true)
-            .default_size(430.0)
-            .min_size(320.0)
-            .max_size(680.0)
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(
-                        &mut self.state.right_tab,
-                        RightTab::Inspector,
-                        "🔍 Inspección & X-Ray",
-                    );
-                    let batch_label = if self.state.checked_paths.is_empty() {
-                        "⚙ Lote & Dry-Run".to_string()
-                    } else {
-                        format!("⚙ Lote & Dry-Run ({})", self.state.checked_paths.len())
-                    };
-                    ui.selectable_value(
-                        &mut self.state.right_tab,
-                        RightTab::BatchEditor,
-                        batch_label,
-                    );
-                    ui.selectable_value(
-                        &mut self.state.right_tab,
-                        RightTab::Clips,
-                        "✂ Clips & Jellyfin",
-                    );
+        // Collapsible bottom waveform + subtitle sync panel.
+        if self.state.show_sync_panel {
+            // Leave room for the file table in short windows; the panel scrolls.
+            let max_h = (ctx.content_rect().height() * if short_sync { 0.6 } else { 0.52 })
+                .clamp(220.0, 640.0);
+            egui::Panel::bottom("muxdesk_sync_panel")
+                .resizable(true)
+                .show_separator_line(false)
+                .default_size(396.0_f32.min(max_h))
+                .min_size(200.0)
+                .max_size(max_h)
+                .frame(ui::panel_frame(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 0,
+                    bottom: 12,
+                }))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("muxdesk_sync_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui::waveform_sync::show_sync_panel(ui, &mut self.state);
+                        });
                 });
-                ui.separator();
+        }
 
-                match self.state.right_tab {
-                    RightTab::Inspector => ui::detail::show_inspector(ui, &mut self.state),
-                    RightTab::BatchEditor => ui::batch::show_batch_editor(ui, &mut self.state),
-                    RightTab::Clips => ui::clips::show_clips_tab(ui, &mut self.state),
-                }
+        // Right side panel: Detalles, Limpiar pistas, Clip. Nothing to show without files.
+        if has_files {
+            egui::Panel::right("muxdesk_right_panel")
+                .resizable(true)
+                .default_size((ctx.content_rect().width() * 0.3).clamp(350.0, 410.0))
+                .min_size(350.0)
+                .max_size(640.0)
+                .show_separator_line(false)
+                .frame(ui::panel_frame(egui::Margin {
+                    left: 0,
+                    right: 12,
+                    top: 0,
+                    bottom: 12,
+                }))
+                .show(ui, |ui| {
+                    let mut active = match self.state.right_tab {
+                        RightTab::Inspector => "detail",
+                        RightTab::BatchEditor => "batch",
+                        RightTab::Clips => "clip",
+                    }
+                    .to_string();
+                    let tabs = [
+                        c::TabDef::new("detail", ts!("Detalles", "Details")),
+                        c::TabDef::new("batch", ts!("Limpiar pistas", "Clean tracks")),
+                        c::TabDef::new("clip", "Clip"),
+                    ];
+                    let _ = c::Tabs::new(ui, "right_panel_tabs")
+                        .variant(c::TabsVariant::Default)
+                        .size(c::TabsSize::Sm)
+                        .accessible_label(ts!("Panel de archivo", "File panel"))
+                        .show(ui, &t, &tabs, &mut active, |ui, id| match id {
+                            "detail" => ui::detail::show_inspector(ui, &mut self.state),
+                            "batch" => ui::batch::show_batch_editor(ui, &mut self.state),
+                            _ => ui::clips::show_clips_tab(ui, &mut self.state),
+                        });
+                    self.state.right_tab = match active.as_str() {
+                        "batch" => RightTab::BatchEditor,
+                        "clip" => RightTab::Clips,
+                        _ => RightTab::Inspector,
+                    };
+                });
+        }
+
+        // Main center panel: virtualized file table or its states.
+        egui::CentralPanel::default()
+            .frame(if has_files {
+                ui::panel_frame(egui::Margin {
+                    left: 12,
+                    right: 10,
+                    top: 0,
+                    bottom: 12,
+                })
+            } else {
+                egui::Frame::new()
+            })
+            .show(ui, |ui| {
+                ui::table::show_file_table(ui, &mut self.state);
             });
 
-        // Main center panel: virtualized file-first table
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui::table::show_file_table(ui, &mut self.state);
-        });
-
-        // Floating quick preview window (Space)
+        // Preview dialog, Jellyfin settings dialog and toasts.
         ui::preview_modal::show_preview_modal(ui, &mut self.state);
+        ui::clips::show_jellyfin_dialog(ui, &mut self.state);
+        let _ = c::toaster(
+            &ctx,
+            &t,
+            "muxdesk_toasts",
+            &mut self.state.toasts,
+            Toaster::new(ts!("Notificaciones", "Notifications")),
+        );
     }
 }
 
 impl eframe::App for MuxdeskApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Cap the font atlas width so egui does not allocate a 16384x32+ RGBA buffer on modern GPUs.
+        if let Some(side) = raw_input.max_texture_side.as_mut() {
+            *side = (*side).min(2048);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.state.poll_events();
@@ -181,6 +279,7 @@ impl eframe::App for MuxdeskApp {
         }
 
         self.render_app_ui(ui);
+        self.state.release_inactive_sync_buffers();
     }
 }
 
@@ -188,8 +287,18 @@ fn main() -> eframe::Result<()> {
     let initial_folder = std::env::args().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("muxdesk — Lossless Media Workshop")
-            .with_inner_size([1340.0, 820.0])
+            .with_title(ts!(
+                "muxdesk — Taller de medios sin pérdida",
+                "muxdesk — Lossless media workshop"
+            ))
+            .with_app_id("muxdesk")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../../../assets/icon/muxdesk-512.png"
+                ))
+                .unwrap_or_default(),
+            )
+            .with_inner_size([1380.0, 840.0])
             .with_min_inner_size([920.0, 560.0]),
         ..Default::default()
     };
@@ -315,7 +424,8 @@ mod headless_screenshots {
             last_prims = ctx.tessellate(output.shapes, 1.0);
         }
 
-        let mut fb = vec![[16u8, 18u8, 24u8]; width * height];
+        let bg = theme::tokens(ctx).colors.background;
+        let mut fb = vec![[bg.r(), bg.g(), bg.b()]; width * height];
 
         for prim in &last_prims {
             let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive else {
@@ -366,11 +476,14 @@ mod headless_screenshots {
                             continue;
                         }
 
-                        // egui vertex colors are premultiplied sRGBA
-                        let vr = (c0[0] as f32 * w0 + c1[0] as f32 * w1 + c2[0] as f32 * w2) / 255.0;
-                        let vg = (c0[1] as f32 * w0 + c1[1] as f32 * w1 + c2[1] as f32 * w2) / 255.0;
-                        let vb = (c0[2] as f32 * w0 + c1[2] as f32 * w1 + c2[2] as f32 * w2) / 255.0;
-                        let va = (c0[3] as f32 * w0 + c1[3] as f32 * w1 + c2[3] as f32 * w2) / 255.0;
+                        let vr =
+                            (c0[0] as f32 * w0 + c1[0] as f32 * w1 + c2[0] as f32 * w2) / 255.0;
+                        let vg =
+                            (c0[1] as f32 * w0 + c1[1] as f32 * w1 + c2[1] as f32 * w2) / 255.0;
+                        let vb =
+                            (c0[2] as f32 * w0 + c1[2] as f32 * w1 + c2[2] as f32 * w2) / 255.0;
+                        let va =
+                            (c0[3] as f32 * w0 + c1[3] as f32 * w1 + c2[3] as f32 * w2) / 255.0;
 
                         let u = v0.uv.x * w0 + v1.uv.x * w1 + v2.uv.x * w2;
                         let v = v0.uv.y * w0 + v1.uv.y * w1 + v2.uv.y * w2;
@@ -424,36 +537,46 @@ mod headless_screenshots {
         );
     }
 
-    #[test]
-    #[ignore]
-    fn capture_gui_screenshots() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let shots_dir = repo_root.join("assets/screenshots");
-        fs::create_dir_all(&shots_dir).expect("create screenshots dir");
+    fn wait_for(mut check: impl FnMut() -> bool, label: &str) {
+        for _ in 0..240 {
+            if check() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for {label}");
+    }
 
-        let demo_dir = std::env::temp_dir().join(format!("muxdesk_shots_{}", std::process::id()));
+    fn build_demo_folder(tag: &str) -> PathBuf {
+        let demo_dir =
+            std::env::temp_dir().join(format!("muxdesk_ui_shots_{}_{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&demo_dir);
         fs::create_dir_all(demo_dir.join("Subs")).expect("create demo dir");
 
-        // Build 5 realistic synthetic videos
         let int_srt = demo_dir.join("_int.srt");
         fs::write(
             &int_srt,
-            "1\n00:00:00,400 --> 00:00:02,000\nBeyond Journey's End — Episode 1\n\n2\n00:00:02,600 --> 00:00:04,600\nTen years after defeating the Demon King.\n",
+            "1\n00:00:00,400 --> 00:00:02,000\nCosta Norte — Episodio 1\n\n2\n00:00:02,600 --> 00:00:04,600\nEl faro seguía encendido.\n",
         )
         .unwrap();
         fs::write(
-            demo_dir.join("Frieren - S01E01 [1080p].spa.srt"),
-            "1\n00:00:00,500 --> 00:00:02,100\nTras el final del viaje — Episodio 1\n\n2\n00:00:02,600 --> 00:00:04,600\nDiez años después de derrotar al Rey Demonio.\n",
+            demo_dir.join("Costa Norte - S01E01 [1080p].spa.srt"),
+            "1\n00:00:00,500 --> 00:00:02,100\nCosta Norte — Episodio 1\n\n2\n00:00:02,600 --> 00:00:04,600\nEl faro seguía encendido.\n",
         )
         .unwrap();
         fs::write(
-            demo_dir.join("Frieren - S01E01 [1080p].gl.srt"),
-            "1\n00:00:00,500 --> 00:00:02,100\nAlén da fin da viaxe — Episodio 1\n\n2\n00:00:02,600 --> 00:00:04,600\nDez anos despois de derrotar o Rei Demo.\n",
+            demo_dir.join("Costa Norte - S01E01 [1080p].gl.srt"),
+            "1\n00:00:00,500 --> 00:00:02,100\nCosta Norte — Episodio 1\n\n2\n00:00:02,600 --> 00:00:04,600\nO faro seguía acendido.\n",
+        )
+        .unwrap();
+        fs::write(
+            demo_dir.join("Subs/Costa_Norte_1x02_spa.srt"),
+            "1\n00:00:00,500 --> 00:00:03,000\nEpisodio 2 en español\n",
         )
         .unwrap();
 
-        let frieren1 = demo_dir.join("Frieren - S01E01 [1080p].mkv");
+        // Big Buck Bunny (open film)
+        let bbb = demo_dir.join("Big Buck Bunny.mkv");
         run_ff(&[
             "-y",
             "-hide_banner",
@@ -462,11 +585,152 @@ mod headless_screenshots {
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=640x360:duration=5:rate=24",
+            "testsrc2=size=640x360:duration=4:rate=24",
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:duration=5,volume='if(between(t,0.5,2.1)+between(t,2.6,4.6),0.9,0.06)':eval=frame",
+            "sine=frequency=440:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=520:duration=4",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:0",
+            "title=English",
+            "-metadata:s:a:1",
+            "language=spa",
+            "-metadata:s:a:1",
+            "title=Español",
+            "-disposition:a:0",
+            "default",
+            "-disposition:a:1",
+            "0",
+            &bbb.to_string_lossy(),
+        ]);
+
+        // Sintel (open film)
+        let sintel = demo_dir.join("Sintel.mkv");
+        run_ff(&[
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=640x360:duration=4:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=330:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=550:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:duration=4",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-map",
+            "3:a",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "dca",
+            "-strict",
+            "-2",
+            "-ac",
+            "2",
+            "-metadata:s:a:0",
+            "language=rus",
+            "-metadata:s:a:0",
+            "title=Русский",
+            "-metadata:s:a:1",
+            "language=spa",
+            "-metadata:s:a:1",
+            "title=Español",
+            "-metadata:s:a:2",
+            "language=glg",
+            "-metadata:s:a:2",
+            "title=Galego",
+            &sintel.to_string_lossy(),
+        ]);
+
+        // Tears of Steel (open film) — HEVC 10-bit forces a transcode verdict.
+        let tos = demo_dir.join("Tears of Steel.mkv");
+        run_ff(&[
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "smptebars=size=640x360:duration=2:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=330:duration=2",
+            "-c:v",
+            "libx265",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "log-level=none",
+            "-c:a",
+            "ac3",
+            "-ac",
+            "6",
+            "-metadata:s:a:0",
+            "language=eng",
+            &tos.to_string_lossy(),
+        ]);
+
+        // Costa Norte (invented series) episode 1, with internal + external subs.
+        let cn1 = demo_dir.join("Costa Norte - S01E01 [1080p].mkv");
+        run_ff(&[
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "gradients=size=1280x720:duration=5:rate=24:c0=0x10203f:c1=0xe8935a:nb_colors=2:x0=640:y0=0:x1=640:y1=720:speed=0.00001",
+            "-f",
+            "lavfi",
+            "-i",
+            // Speech-like bursts, so the waveform has something to align to.
+            "aevalsrc='0.7*sin(880*PI*t)*(between(t,0.4,2)+between(t,2.6,4.6))*(0.2+0.8*abs(sin(9*t)*sin(23*t)))':d=5",
             "-f",
             "lavfi",
             "-i",
@@ -505,6 +769,8 @@ mod headless_screenshots {
             "title=Japanese Original",
             "-metadata:s:a:1",
             "language=eng",
+            "-metadata:s:a:1",
+            "title=English",
             "-metadata:s:a:2",
             "language=und",
             "-metadata:s:s:0",
@@ -515,11 +781,11 @@ mod headless_screenshots {
             "0",
             "-disposition:a:2",
             "0",
-            &frieren1.to_string_lossy(),
+            &cn1.to_string_lossy(),
         ]);
         let _ = fs::remove_file(&int_srt);
 
-        let frieren2 = demo_dir.join("Frieren - S01E02 [1080p].mkv");
+        let cn2 = demo_dir.join("Costa Norte - S01E02 [1080p].mkv");
         run_ff(&[
             "-y",
             "-hide_banner",
@@ -557,194 +823,275 @@ mod headless_screenshots {
             "language=jpn",
             "-metadata:s:a:1",
             "language=spa",
-            &frieren2.to_string_lossy(),
+            &cn2.to_string_lossy(),
         ]);
+
+        // Unreadable file stays listed with its error.
         fs::write(
-            demo_dir.join("Subs/Frieren_1x02_spa.srt"),
-            "1\n00:00:00,500 --> 00:00:03,000\nEpisodio 2 en español\n",
+            demo_dir.join("Costa Norte - S01E03 [1080p].mkv"),
+            b"not a video",
         )
         .unwrap();
 
-        let concert = demo_dir.join("Concert.Live.2025.FLAC.7.1.mkv");
-        run_ff(&[
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=640x360:duration=3:rate=24",
-            "-f",
-            "lavfi",
-            "-i",
-            "anoisesrc=color=pink:duration=3:a=0.3",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-preset",
-            "ultrafast",
-            "-c:a",
-            "flac",
-            "-ac",
-            "8",
-            "-metadata:s:a:0",
-            "language=eng",
-            "-metadata:s:a:0",
-            "title=Surround 7.1",
-            &concert.to_string_lossy(),
-        ]);
+        demo_dir
+    }
 
-        let dune = demo_dir.join("Dune.Part.Two.2024.HEVC.10bit.mkv");
-        run_ff(&[
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=640x360:duration=2:rate=24",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=330:duration=2",
-            "-c:v",
-            "libx265",
-            "-pix_fmt",
-            "yuv420p10le",
-            "-preset",
-            "ultrafast",
-            "-x265-params",
-            "log-level=none",
-            "-c:a",
-            "ac3",
-            "-ac",
-            "6",
-            "-metadata:s:a:0",
-            "language=eng",
-            &dune.to_string_lossy(),
-        ]);
+    fn reset_scenario(state: &mut AppState) {
+        if state.show_preview {
+            state.toggle_preview();
+        }
+        state.show_sync_panel = false;
+        state.show_jellyfin_dialog = false;
+        state.checked_paths.clear();
+        state.plans_dirty = true;
+        state.remux_outcomes.clear();
+        state.expanded_log_idx = None;
+        state.pending_apply_without_backup = false;
+        state.search_query.clear();
+        state.status_filter = state::StatusFilter::All;
+        state.show_preview = false;
+    }
 
-        let trailer = demo_dir.join("Trailer.WebSafe.mp4");
-        run_ff(&[
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "rgbtestsrc=size=640x360:duration=3:rate=24",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:duration=3",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-preset",
-            "ultrafast",
-            "-c:a",
-            "aac",
-            "-ac",
-            "2",
-            "-metadata:s:a:0",
-            "language=spa",
-            &trailer.to_string_lossy(),
-        ]);
-
+    fn make_app(initial: Option<PathBuf>) -> (egui::Context, MuxdeskApp) {
         let ctx = egui::Context::default();
         ui::apply_studio_theme(&ctx);
         let mut app = MuxdeskApp {
-            state: AppState::new(Some(demo_dir.clone())),
+            state: AppState::new(initial),
         };
-        let mut textures = HashMap::new();
-
-        // Wait for startup tool detection + directory scan
-        for _ in 0..80 {
+        for _ in 0..160 {
             app.state.poll_events();
-            if app.state.tools.is_some() && !app.state.is_scanning && !app.state.entries.is_empty()
-            {
+            if app.state.tools.is_some() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        (ctx, app)
+    }
+
+    fn shoot_size(
+        shots_dir: &Path,
+        demo_dir: &Path,
+        width: usize,
+        height: usize,
+        names: &DemoNames,
+    ) {
+        let suffix = format!("{width}x{height}");
+
+        // 1. Empty state on a fresh context.
+        {
+            let (ctx, mut app) = make_app(None);
+            let mut textures = HashMap::new();
+            render_frame_to_png(
+                &ctx,
+                &mut app,
+                &mut textures,
+                width,
+                height,
+                &shots_dir.join(format!("empty-{suffix}.png")),
+            );
         }
 
-        // Shot 1: Main Explorer + DirectPlay X-Ray Inspector (select Dune HEVC 10-bit 🔴)
-        app.state.select_active_path(dune.clone());
+        let (ctx, mut app) = make_app(Some(demo_dir.to_path_buf()));
+        wait_for(
+            || {
+                app.state.poll_events();
+                app.state.tools.is_some() && !app.state.is_scanning && app.state.entries.len() >= 5
+            },
+            "initial scan",
+        );
+        let mut textures = HashMap::new();
+        // A profile that gives the demo files different verdicts, and a path
+        // that does not leak this machine's temporary folder.
+        app.state.selected_profile_idx = app
+            .state
+            .profiles
+            .iter()
+            .position(|p| p.id == "vaapi_modest")
+            .expect("built-in profile");
+        app.state.reevaluate_all_directplay();
+        app.state.current_folder = Some(PathBuf::from("/media/Series"));
+
+        // 2. Details.
+        reset_scenario(&mut app.state);
+        app.state.select_active_path(names.tears.clone());
         app.state.right_tab = RightTab::Inspector;
         render_frame_to_png(
             &ctx,
             &mut app,
             &mut textures,
-            1380,
-            840,
-            &shots_dir.join("01-inspector-xray.png"),
+            width,
+            height,
+            &shots_dir.join(format!("details-{suffix}.png")),
         );
 
-        // Shot 2: Bottom GPU Waveform + Visual Subtitle Sync on Frieren E01
-        app.state.select_active_path(frieren1.clone());
-        app.state.show_sync_panel = true;
-        app.state.ensure_sync_data();
-        for _ in 0..80 {
-            app.state.poll_events();
-            if !app.state.has_background_work() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        app.state.sync_offset_ms = 250;
-        render_frame_to_png(
-            &ctx,
-            &mut app,
-            &mut textures,
-            1380,
-            840,
-            &shots_dir.join("02-waveform-sync.png"),
-        );
-
-        // Shot 3: Batch Rule Editor & Dry-Run Diff Preview (select Frieren E01 & E02)
-        app.state.show_sync_panel = false;
-        app.state.checked_paths.insert(frieren1.clone());
-        app.state.checked_paths.insert(frieren2.clone());
+        // 3. Batch with changes.
+        reset_scenario(&mut app.state);
+        app.state.select_active_path(names.episode1.clone());
+        app.state.checked_paths.insert(names.episode1.clone());
+        app.state.checked_paths.insert(names.episode2.clone());
+        app.state.rule_draft.set_keep_audio_lang("eng", false);
+        app.state.rule_draft.remap_from = "und".into();
+        app.state.rule_draft.remap_to = "glg".into();
+        app.state.rule_draft.default_sub_lang = "spa".into();
+        app.state.rule_draft.attach_external_subs = true;
+        app.state.sync_rule_from_draft();
         app.state.plans_dirty = true;
         app.state.right_tab = RightTab::BatchEditor;
         render_frame_to_png(
             &ctx,
             &mut app,
             &mut textures,
-            1380,
-            840,
-            &shots_dir.join("03-batch-dryrun.png"),
+            width,
+            height,
+            &shots_dir.join(format!("batch-changes-{suffix}.png")),
         );
 
-        // Shot 4: Space Quick Preview Modal + Clips & Jellyfin tab
-        app.state.right_tab = RightTab::Clips;
-        app.state.set_clip_in(500);
-        app.state.set_clip_out(4200);
-        app.state.toggle_preview();
-        app.state.preview_ms = 1200;
-        app.state.request_preview_now();
-        app.state.ensure_preview_frame();
-        for _ in 0..80 {
-            app.state.poll_events();
-            if !app.state.has_background_work() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        // 4. Batch result: one success with backup, one failure.
+        reset_scenario(&mut app.state);
+        app.state.select_active_path(names.episode1.clone());
+        app.state.checked_paths.insert(names.episode1.clone());
+        app.state.checked_paths.insert(names.episode2.clone());
+        app.state.plans_dirty = true;
+        app.state.right_tab = RightTab::BatchEditor;
+        app.state.remux_outcomes = vec![
+            muxdesk_core::RemuxOutcome {
+                source_path: names.episode1.clone(),
+                engine: muxdesk_core::RemuxEngine::Ffmpeg,
+                command_preview: "ffmpeg -y -i «Costa Norte - S01E01 [1080p].mkv» …".into(),
+                succeeded: true,
+                skipped: false,
+                cancelled: false,
+                backup_path: Some(names.episode1.with_extension("mkv.bak")),
+                log: "Remux completado.".into(),
+                error: None,
+            },
+            muxdesk_core::RemuxOutcome {
+                source_path: names.episode2.clone(),
+                engine: muxdesk_core::RemuxEngine::Ffmpeg,
+                command_preview: "ffmpeg -y -i «Costa Norte - S01E02 [1080p].mkv» …".into(),
+                succeeded: false,
+                skipped: false,
+                cancelled: false,
+                backup_path: None,
+                log: "Error de muxeo.".into(),
+                error: Some("El archivo de salida temporal no se pudo escribir.".into()),
+            },
+        ];
         render_frame_to_png(
             &ctx,
             &mut app,
             &mut textures,
-            1380,
-            840,
-            &shots_dir.join("04-preview-clips.png"),
+            width,
+            height,
+            &shots_dir.join(format!("batch-result-{suffix}.png")),
         );
 
+        // 5. Preview dialog.
+        reset_scenario(&mut app.state);
+        app.state.select_active_path(names.episode1.clone());
+        app.state.right_tab = RightTab::Clips;
+        app.state.set_clip_in(500);
+        app.state.set_clip_out(4200);
+        app.state.show_preview = true;
+        app.state.preview_ms = 1200;
+        app.state.request_preview_now();
+        app.state.ensure_preview_frame();
+        app.state.ensure_sync_data();
+        wait_for(
+            || {
+                app.state.poll_events();
+                app.state.preview_frame.is_some()
+                    && !app.state.preview_in_flight
+                    && app.state.sync_doc.is_some()
+            },
+            "preview frame",
+        );
+        render_frame_to_png(
+            &ctx,
+            &mut app,
+            &mut textures,
+            width,
+            height,
+            &shots_dir.join(format!("preview-{suffix}.png")),
+        );
+
+        // 6. Subtitle sync panel.
+        if app.state.show_preview {
+            app.state.toggle_preview();
+        }
+        reset_scenario(&mut app.state);
+        app.state.select_active_path(names.episode1.clone());
+        app.state.right_tab = RightTab::Inspector;
+        app.state.show_sync_panel = true;
+        app.state.ensure_sync_data();
+        wait_for(
+            || {
+                app.state.poll_events();
+                app.state.waveform.is_some()
+                    && app.state.sync_doc.is_some()
+                    && !app.state.has_background_work()
+            },
+            "sync data",
+        );
+        app.state.sync_offset_ms = 250;
+        app.state.sync_offset_text = "250".into();
+        render_frame_to_png(
+            &ctx,
+            &mut app,
+            &mut textures,
+            width,
+            height,
+            &shots_dir.join(format!("sync-{suffix}.png")),
+        );
+
+        // 7. Clip tab.
+        reset_scenario(&mut app.state);
+        app.state.select_active_path(names.episode1.clone());
+        app.state.right_tab = RightTab::Clips;
+        app.state.set_clip_in(500);
+        app.state.set_clip_out(4200);
+        app.state.update_clip_output_suggestion();
+        render_frame_to_png(
+            &ctx,
+            &mut app,
+            &mut textures,
+            width,
+            height,
+            &shots_dir.join(format!("clip-{suffix}.png")),
+        );
+    }
+
+    struct DemoNames {
+        tears: PathBuf,
+        episode1: PathBuf,
+        episode2: PathBuf,
+    }
+
+    // One test per window size, so they run side by side.
+    #[test]
+    #[ignore]
+    fn capture_gui_screenshots_default_window() {
+        capture(1380, 840);
+    }
+
+    #[test]
+    #[ignore]
+    fn capture_gui_screenshots_smallest_window() {
+        capture(920, 560);
+    }
+
+    fn capture(w: usize, h: usize) {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let shots_dir = repo_root.join("target/ui-shots");
+        fs::create_dir_all(&shots_dir).expect("create screenshots dir");
+
+        let demo_dir = build_demo_folder(&w.to_string());
+        let names = DemoNames {
+            tears: demo_dir.join("Tears of Steel.mkv"),
+            episode1: demo_dir.join("Costa Norte - S01E01 [1080p].mkv"),
+            episode2: demo_dir.join("Costa Norte - S01E02 [1080p].mkv"),
+        };
+        shoot_size(&shots_dir, &demo_dir, w, h, &names);
         let _ = fs::remove_dir_all(&demo_dir);
     }
 }

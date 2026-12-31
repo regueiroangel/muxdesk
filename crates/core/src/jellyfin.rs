@@ -1,9 +1,10 @@
+use crate::{tr, ts};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,15 +43,49 @@ pub fn load_jellyfin_config() -> JellyfinConfig {
 /// Persist `jellyfin.toml` into the user config directory.
 pub fn save_jellyfin_config(cfg: &JellyfinConfig) -> Result<(), String> {
     let path = jellyfin_config_path().ok_or_else(|| {
-        "No se pudo determinar el directorio de configuración del usuario.".to_string()
+        ts!(
+            "No se pudo determinar el directorio de configuración del usuario.",
+            "Could not determine the user configuration directory."
+        )
+        .to_string()
     })?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("No se pudo crear {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            tr!(
+                "No se pudo crear {}: {e}",
+                "Could not create {}: {e}",
+                parent.display()
+            )
+        })?;
     }
-    let text = toml::to_string_pretty(cfg)
-        .map_err(|e| format!("No se pudo serializar la configuración de Jellyfin: {e}"))?;
-    fs::write(&path, text).map_err(|e| format!("No se pudo escribir {}: {e}", path.display()))
+    let text = toml::to_string_pretty(cfg).map_err(|e| {
+        tr!(
+            "No se pudo serializar la configuración de Jellyfin: {e}",
+            "Could not serialize the Jellyfin settings: {e}"
+        )
+    })?;
+    write_private(&path, &text).map_err(|e| {
+        tr!(
+            "No se pudo escribir {}: {e}",
+            "Could not write {}: {e}",
+            path.display()
+        )
+    })
+}
+
+/// The file holds an administrator key, so only its owner may read it.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        if path.exists() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 pub fn jellyfin_config_path() -> Option<PathBuf> {
@@ -59,62 +94,118 @@ pub fn jellyfin_config_path() -> Option<PathBuf> {
 
 /// Query the Jellyfin server info to verify connectivity and credentials.
 ///
-/// Tries `GET /System/Info/Public` first, then `GET /System/Info` with the API token.
+/// With an API key it asks `GET /System/Info`, which only answers when the key is valid.
+/// Without one it can only check that the server is reachable (`GET /System/Info/Public`).
 pub fn test_connection(cfg: &JellyfinConfig) -> Result<String, String> {
     let base = validate_base_url(cfg)?;
-    let (mut status, mut body) = http_request(&base, "GET", "/System/Info/Public", &cfg.api_key)?;
-    if !(200..300).contains(&status) && !cfg.api_key.trim().is_empty() {
-        let (s2, b2) = http_request(&base, "GET", "/System/Info", &cfg.api_key)?;
-        status = s2;
-        body = b2;
-    }
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "Jellyfin respondió HTTP {status}{}",
-            error_suffix(&body)
-        ));
-    }
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+    let has_key = !cfg.api_key.trim().is_empty();
+    let endpoint = if has_key {
+        "/System/Info"
+    } else {
+        "/System/Info/Public"
+    };
+    let (status, body) = http_request(&base, "GET", endpoint, &cfg.api_key)?;
+    check_status(status, &body)?;
+    let server = describe_server(&body);
+    Ok(if has_key {
+        tr!("{server}: API key válida.", "{server}: API key is valid.")
+    } else {
+        tr!(
+            "{server} responde. Falta la API key para poder actualizar la biblioteca.",
+            "{server} responds. An API key is needed to refresh the library."
+        )
+    })
+}
+
+fn describe_server(body: &str) -> String {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
         let name = json.get("ServerName").and_then(|v| v.as_str());
         let version = json.get("Version").and_then(|v| v.as_str());
         match (name, version) {
-            (Some(n), Some(v)) => return Ok(format!("Jellyfin '{n}' v{v}")),
-            (Some(n), None) => return Ok(format!("Jellyfin '{n}'")),
-            (None, Some(v)) => return Ok(format!("Jellyfin v{v}")),
+            (Some(n), Some(v)) => return format!("Jellyfin '{n}' v{v}"),
+            (Some(n), None) => return format!("Jellyfin '{n}'"),
+            (None, Some(v)) => return format!("Jellyfin v{v}"),
             _ => {}
         }
     }
-    Ok(format!("Jellyfin responde correctamente (HTTP {status})"))
+    "Jellyfin".to_string()
+}
+
+fn check_status(status: u16, body: &str) -> Result<(), String> {
+    match status {
+        200..=299 => Ok(()),
+        401 => Err(ts!(
+            "Jellyfin no acepta la API key (HTTP 401). Crea una en Panel de control, Claves API.",
+            "Jellyfin rejected the API key (HTTP 401). Create one in Dashboard, API Keys."
+        )
+        .to_string()),
+        403 => Err(ts!(
+            "La API key no tiene permiso de administrador (HTTP 403).",
+            "The API key has no administrator permission (HTTP 403)."
+        )
+        .to_string()),
+        _ => Err(tr!(
+            "Jellyfin respondió HTTP {status}{}",
+            "Jellyfin answered HTTP {status}{}",
+            error_suffix(body)
+        )),
+    }
+}
+
+/// Jellyfin 12 rejects the old `X-Emby-Token` header; this form works on old and new servers.
+fn auth_header(api_key: &str) -> Option<String> {
+    let key: String = api_key
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .collect();
+    (!key.is_empty()).then(|| format!("Authorization: MediaBrowser Token=\"{key}\""))
 }
 
 /// Trigger a Jellyfin library refresh (or a single item refresh when `library_id` is set).
 pub fn trigger_library_refresh(cfg: &JellyfinConfig) -> Result<String, String> {
     let base = validate_base_url(cfg)?;
     let (endpoint, is_item) = match cfg.library_id.as_deref().map(str::trim) {
-        Some(id) if !id.is_empty() => (format!("/Items/{id}/Refresh?Recursive=true"), true),
+        Some(id) if !id.is_empty() => (
+            format!(
+                "/Items/{id}/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default"
+            ),
+            true,
+        ),
         _ => ("/Library/Refresh".to_string(), false),
     };
     let (status, body) = http_request(&base, "POST", &endpoint, &cfg.api_key)?;
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "Jellyfin rechazó la actualización (HTTP {status}){}",
-            error_suffix(&body)
-        ));
-    }
+    check_status(status, &body)?;
     Ok(if is_item {
-        "Actualización de elemento enviada a Jellyfin.".to_string()
+        ts!(
+            "Actualización de elemento enviada a Jellyfin.",
+            "Item refresh sent to Jellyfin."
+        )
+        .to_string()
     } else {
-        "Actualización de biblioteca enviada a Jellyfin.".to_string()
+        ts!(
+            "Actualización de biblioteca enviada a Jellyfin.",
+            "Library refresh sent to Jellyfin."
+        )
+        .to_string()
     })
 }
 
 fn validate_base_url(cfg: &JellyfinConfig) -> Result<String, String> {
     let base = cfg.normalized_base_url();
     if base.is_empty() {
-        return Err("La URL base de Jellyfin está vacía.".to_string());
+        return Err(ts!(
+            "La URL base de Jellyfin está vacía.",
+            "The Jellyfin base URL is empty."
+        )
+        .to_string());
     }
     if !base.starts_with("http://") && !base.starts_with("https://") {
-        return Err("La URL de Jellyfin debe empezar por http:// o https://.".to_string());
+        return Err(ts!(
+            "La URL de Jellyfin debe empezar por http:// o https://.",
+            "The Jellyfin URL must start with http:// or https://."
+        )
+        .to_string());
     }
     Ok(base)
 }
@@ -135,22 +226,33 @@ fn http_request(
     endpoint: &str,
     api_key: &str,
 ) -> Result<(u16, String), String> {
-    let (scheme, rest) = base_url
-        .split_once("://")
-        .ok_or_else(|| "URL de Jellyfin inválida (falta el esquema).".to_string())?;
+    let (scheme, rest) = base_url.split_once("://").ok_or_else(|| {
+        ts!(
+            "URL de Jellyfin inválida (falta el esquema).",
+            "Invalid Jellyfin URL (missing scheme)."
+        )
+        .to_string()
+    })?;
     let (authority, path_prefix) = match rest.split_once('/') {
         Some((auth, path)) => (auth.to_string(), format!("/{path}")),
         None => (rest.to_string(), String::new()),
     };
     if authority.is_empty() {
-        return Err("URL de Jellyfin inválida (falta el host).".to_string());
+        return Err(ts!(
+            "URL de Jellyfin inválida (falta el host).",
+            "Invalid Jellyfin URL (missing host)."
+        )
+        .to_string());
     }
     let target = format!("{path_prefix}{endpoint}");
     let url = format!("{base_url}{endpoint}");
     match scheme.to_ascii_lowercase().as_str() {
         "http" => http_over_tcp(&authority, &target, method, api_key),
         "https" => https_via_curl(&url, method, api_key),
-        other => Err(format!("Esquema no soportado: {other}://")),
+        other => Err(tr!(
+            "Esquema no soportado: {other}://",
+            "Unsupported scheme: {other}://"
+        )),
     }
 }
 
@@ -167,10 +269,18 @@ fn http_over_tcp(
     };
     let addrs: Vec<_> = host_port
         .to_socket_addrs()
-        .map_err(|e| format!("No se pudo resolver '{host_port}': {e}"))?
+        .map_err(|e| {
+            tr!(
+                "No se pudo resolver '{host_port}': {e}",
+                "Could not resolve '{host_port}': {e}"
+            )
+        })?
         .collect();
     if addrs.is_empty() {
-        return Err(format!("No se encontró dirección para '{host_port}'."));
+        return Err(tr!(
+            "No se encontró dirección para '{host_port}'.",
+            "No address found for '{host_port}'."
+        ));
     }
     let mut stream = None;
     let mut last_err = String::new();
@@ -183,24 +293,32 @@ fn http_over_tcp(
             Err(e) => last_err = e.to_string(),
         }
     }
-    let mut stream = stream
-        .ok_or_else(|| format!("No se pudo conectar a Jellyfin ({authority}): {last_err}"))?;
+    let mut stream = stream.ok_or_else(|| {
+        tr!(
+            "No se pudo conectar a Jellyfin ({authority}): {last_err}",
+            "Could not connect to Jellyfin ({authority}): {last_err}"
+        )
+    })?;
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
 
     let mut request = format!(
         "{method} {target} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/json\r\nConnection: close\r\n"
     );
-    if !api_key.trim().is_empty() {
-        request.push_str(&format!("X-Emby-Token: {}\r\n", api_key.trim()));
+    if let Some(header) = auth_header(api_key) {
+        request.push_str(&header);
+        request.push_str("\r\n");
     }
     if method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("PUT") {
         request.push_str("Content-Length: 0\r\n");
     }
     request.push_str("\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("Error al enviar la petición HTTP a Jellyfin: {e}"))?;
+    stream.write_all(request.as_bytes()).map_err(|e| {
+        tr!(
+            "Error al enviar la petición HTTP a Jellyfin: {e}",
+            "Error sending the HTTP request to Jellyfin: {e}"
+        )
+    })?;
     let _ = stream.flush();
 
     let mut response = Vec::new();
@@ -219,20 +337,27 @@ fn http_over_tcp(
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
                 if response.is_empty() {
-                    return Err(
-                        "Tiempo de espera agotado esperando respuesta de Jellyfin.".to_string()
-                    );
+                    return Err(ts!(
+                        "Tiempo de espera agotado esperando respuesta de Jellyfin.",
+                        "Timed out waiting for Jellyfin."
+                    )
+                    .to_string());
                 }
                 break;
             }
-            Err(e) => return Err(format!("Error leyendo respuesta de Jellyfin: {e}")),
+            Err(e) => {
+                return Err(tr!(
+                    "Error leyendo respuesta de Jellyfin: {e}",
+                    "Error reading the Jellyfin response: {e}"
+                ));
+            }
         }
     }
     parse_http_response(&response)
 }
 
 fn https_via_curl(url: &str, method: &str, api_key: &str) -> Result<(u16, String), String> {
-    let mut cmd = Command::new("curl");
+    let mut cmd = crate::tools::command("curl");
     cmd.args([
         "-sS",
         "--max-time",
@@ -242,32 +367,44 @@ fn https_via_curl(url: &str, method: &str, api_key: &str) -> Result<(u16, String
         "-w",
         "\n%{http_code}",
     ]);
-    if !api_key.trim().is_empty() {
-        cmd.args(["-H", &format!("X-Emby-Token: {}", api_key.trim())]);
-    }
-    cmd.args(["-H", "Accept: application/json"]);
-    cmd.arg(url);
-    let output = match cmd.output() {
+    // The key goes through stdin so other users cannot read it in the process list.
+    cmd.args(["-H", "Accept: application/json", "-H", "@-"]);
+    cmd.arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = match cmd.spawn().and_then(|mut child| {
+        if let (Some(mut stdin), Some(header)) = (child.stdin.take(), auth_header(api_key)) {
+            let _ = stdin.write_all(header.as_bytes());
+        }
+        child.wait_with_output()
+    }) {
         Ok(o) => o,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(
-                "Las URL HTTPS de Jellyfin requieren 'curl' instalado en el sistema (o usa http:// en la LAN)."
+                ts!("Las URL HTTPS de Jellyfin requieren 'curl' instalado en el sistema (o usa http:// en la LAN).", "HTTPS Jellyfin URLs need 'curl' installed (or use http:// on your LAN).")
                     .to_string(),
             );
         }
-        Err(e) => return Err(format!("No se pudo ejecutar curl: {e}")),
+        Err(e) => {
+            return Err(tr!(
+                "No se pudo ejecutar curl: {e}",
+                "Could not run curl: {e}"
+            ));
+        }
     };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("curl falló: {}", stderr.trim()));
+        return Err(tr!("curl falló: {}", "curl failed: {}", stderr.trim()));
     }
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let (body, code_text) = text
-        .rsplit_once('\n')
-        .ok_or_else(|| "Respuesta de curl inesperada.".to_string())?;
+    let (body, code_text) = text.rsplit_once('\n').ok_or_else(|| {
+        ts!("Respuesta de curl inesperada.", "Unexpected curl response.").to_string()
+    })?;
     let code: u16 = code_text.trim().parse().map_err(|_| {
-        format!(
+        tr!(
             "Código HTTP inválido devuelto por curl: '{}'",
+            "Invalid HTTP code returned by curl: '{}'",
             code_text.trim()
         )
     })?;
@@ -275,8 +412,13 @@ fn https_via_curl(url: &str, method: &str, api_key: &str) -> Result<(u16, String
 }
 
 fn parse_http_response(response: &[u8]) -> Result<(u16, String), String> {
-    let header_end = find_subslice(response, b"\r\n\r\n")
-        .ok_or_else(|| "Respuesta HTTP incompleta o inválida de Jellyfin.".to_string())?;
+    let header_end = find_subslice(response, b"\r\n\r\n").ok_or_else(|| {
+        ts!(
+            "Respuesta HTTP incompleta o inválida de Jellyfin.",
+            "Incomplete or invalid HTTP response from Jellyfin."
+        )
+        .to_string()
+    })?;
     let header_text = String::from_utf8_lossy(&response[..header_end]);
     let body_bytes = &response[header_end + 4..];
     let mut lines = header_text.lines();
@@ -285,7 +427,12 @@ fn parse_http_response(response: &[u8]) -> Result<(u16, String), String> {
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| format!("Línea de estado HTTP inválida: '{status_line}'"))?;
+        .ok_or_else(|| {
+            tr!(
+                "Línea de estado HTTP inválida: '{status_line}'",
+                "Invalid HTTP status line: '{status_line}'"
+            )
+        })?;
     let chunked = lines.any(|line| {
         let lower = line.to_ascii_lowercase();
         lower.starts_with("transfer-encoding:") && lower.contains("chunked")
@@ -369,12 +516,14 @@ mod tests {
         assert!(msg.contains("TestJelly"));
         assert!(msg.contains("10.9.0"));
         let req = handle.join().unwrap();
-        assert!(req.starts_with("GET /System/Info/Public HTTP/1.1"));
-        assert!(req.contains("X-Emby-Token: secret-token"));
+        assert!(req.starts_with("GET /System/Info HTTP/1.1"));
+        assert!(req.contains("Authorization: MediaBrowser Token=\"secret-token\"\r\n"));
+        assert!(!req.contains("X-Emby-Token"));
     }
 
     #[test]
     fn item_refresh_uses_expected_endpoint() {
+        crate::i18n::set_lang(crate::i18n::Lang::Es);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
@@ -396,6 +545,44 @@ mod tests {
         let msg = trigger_library_refresh(&cfg).unwrap();
         assert!(msg.contains("elemento"));
         let req = handle.join().unwrap();
-        assert!(req.starts_with("POST /Items/abc123/Refresh?Recursive=true HTTP/1.1"));
+        assert!(req.starts_with("POST /Items/abc123/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default HTTP/1.1"));
+    }
+
+    #[test]
+    fn wrong_key_is_reported_and_not_accepted() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let cfg = JellyfinConfig {
+            enabled: true,
+            base_url: format!("http://{addr}"),
+            api_key: "wrong".to_string(),
+            library_id: None,
+        };
+        assert!(test_connection(&cfg).unwrap_err().contains("401"));
+        handle.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("muxdesk_jf_{}.toml", std::process::id()));
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, "new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_file(&path).unwrap();
     }
 }

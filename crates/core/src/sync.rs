@@ -1,9 +1,10 @@
 use crate::tools::ToolAvailability;
 use crate::waveform::WaveformData;
+use crate::{tr, ts};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone)]
@@ -64,10 +65,21 @@ pub fn shift_subtitle_file(
     output: &Path,
     offset_ms: i64,
 ) -> Result<SyncResult, String> {
-    let bytes = fs::read(input).map_err(|e| format!("no se pudo leer {}: {e}", input.display()))?;
+    let bytes = fs::read(input).map_err(|e| {
+        tr!(
+            "no se pudo leer {}: {e}",
+            "could not read {}: {e}",
+            input.display()
+        )
+    })?;
     let raw = String::from_utf8_lossy(&bytes).into_owned();
-    let format = detect_subtitle_format(input, &raw)
-        .ok_or_else(|| format!("formato de subtítulo no soportado para {}", input.display()))?;
+    let format = detect_subtitle_format(input, &raw).ok_or_else(|| {
+        tr!(
+            "formato de subtítulo no soportado para {}",
+            "unsupported subtitle format for {}",
+            input.display()
+        )
+    })?;
 
     let (content, shifted_cues) = match format {
         SubtitleFormat::Srt => shift_srt_content(&raw, offset_ms),
@@ -82,10 +94,18 @@ pub fn shift_subtitle_file(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "subtitle".to_string())
     ));
-    fs::write(&tmp, content).map_err(|e| format!("error escribiendo temporal: {e}"))?;
+    fs::write(&tmp, content).map_err(|e| {
+        tr!(
+            "error escribiendo temporal: {e}",
+            "error writing temporary file: {e}"
+        )
+    })?;
     fs::rename(&tmp, output).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        format!("error moviendo resultado: {e}")
+        tr!(
+            "error moviendo resultado: {e}",
+            "error moving the result: {e}"
+        )
     })?;
 
     let format_name = match format {
@@ -94,9 +114,15 @@ pub fn shift_subtitle_file(
     };
     Ok(SyncResult {
         output_path: output.to_path_buf(),
-        method: format!("offset manual ({offset_ms:+} ms)"),
+        method: tr!(
+            "offset manual ({offset_ms:+} ms)",
+            "manual offset ({offset_ms:+} ms)"
+        ),
         shifted_cues,
-        log: format!("Desplazadas {shifted_cues} líneas de {format_name} en {offset_ms:+} ms."),
+        log: tr!(
+            "Desplazadas {shifted_cues} líneas de {format_name} en {offset_ms:+} ms.",
+            "Shifted {shifted_cues} {format_name} lines by {offset_ms:+} ms."
+        ),
     })
 }
 
@@ -186,10 +212,21 @@ fn detect_line_ending(raw: &str) -> &'static str {
 
 /// Read and parse an external `.srt` or `.ass`/`.ssa` subtitle file.
 pub fn parse_subtitle_file(path: &Path) -> Result<SubtitleDocument, String> {
-    let bytes = fs::read(path).map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+    let bytes = fs::read(path).map_err(|e| {
+        tr!(
+            "no se pudo leer {}: {e}",
+            "could not read {}: {e}",
+            path.display()
+        )
+    })?;
     let content = String::from_utf8_lossy(&bytes).into_owned();
-    let format = detect_subtitle_format(path, &content)
-        .ok_or_else(|| format!("formato de subtítulo no soportado para {}", path.display()))?;
+    let format = detect_subtitle_format(path, &content).ok_or_else(|| {
+        tr!(
+            "formato de subtítulo no soportado para {}",
+            "unsupported subtitle format for {}",
+            path.display()
+        )
+    })?;
     let mut doc = parse_subtitle_str(&content, format);
     doc.source_path = Some(path.to_path_buf());
     Ok(doc)
@@ -370,14 +407,15 @@ pub fn extract_internal_subtitle(
 ) -> Result<SubtitleDocument, String> {
     let ffmpeg = require_ffmpeg(tools)?;
     if !video_path.exists() {
-        return Err(format!(
+        return Err(tr!(
             "no existe el archivo de vídeo: {}",
+            "video file does not exist: {}",
             video_path.display()
         ));
     }
 
     let run = |format_name: &str| -> Result<(bool, String, String), String> {
-        let output = Command::new(&ffmpeg)
+        let output = crate::tools::command(&ffmpeg)
             .arg("-v")
             .arg("error")
             .arg("-i")
@@ -389,7 +427,12 @@ pub fn extract_internal_subtitle(
             .arg("pipe:1")
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("no se pudo ejecutar ffmpeg: {e}"))?;
+            .map_err(|e| {
+                tr!(
+                    "no se pudo ejecutar ffmpeg: {e}",
+                    "could not run ffmpeg: {e}"
+                )
+            })?;
         Ok((
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -421,12 +464,17 @@ pub fn extract_internal_subtitle(
         reasons.push(format!("ass: {ass_stderr}"));
     }
     let detail = if reasons.is_empty() {
-        "no se obtuvieron subtítulos (puede ser una pista bitmap como PGS/VobSub)".to_string()
+        ts!(
+            "no se obtuvieron subtítulos (puede ser una pista bitmap como PGS/VobSub)",
+            "no subtitles were extracted (it may be a bitmap track such as PGS/VobSub)"
+        )
+        .to_string()
     } else {
         reasons.join("; ")
     };
-    Err(format!(
+    Err(tr!(
         "no se pudo extraer el subtítulo interno {sub_stream_index} de {}: {detail}",
+        "could not extract internal subtitle {sub_stream_index} from {}: {detail}",
         video_path.display()
     ))
 }
@@ -501,28 +549,45 @@ pub fn shift_internal_subtitle_lossless(
 ) -> Result<SyncResult, String> {
     let ffmpeg = require_ffmpeg(tools)?;
     if !video_path.exists() {
-        return Err(format!(
+        return Err(tr!(
             "no existe el archivo de vídeo: {}",
+            "video file does not exist: {}",
             video_path.display()
         ));
     }
     if offset_ms == 0 {
         return Ok(SyncResult {
             output_path: video_path.to_path_buf(),
-            method: "subtítulo interno sin desplazamiento (0 ms)".to_string(),
+            method: ts!(
+                "subtítulo interno sin desplazamiento (0 ms)",
+                "internal subtitle, no offset (0 ms)"
+            )
+            .to_string(),
             shifted_cues: 0,
-            log: "No se aplicó ningún desplazamiento (0 ms); no se modificó el archivo."
-                .to_string(),
+            log: ts!(
+                "No se aplicó ningún desplazamiento (0 ms); no se modificó el archivo.",
+                "No offset applied (0 ms); the file was not modified."
+            )
+            .to_string(),
         });
     }
 
     let temp_output = build_video_temp_path(video_path);
+    let temp_dir = temp_output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let source_bytes = fs::metadata(video_path).map(|m| m.len()).unwrap_or(0);
+    crate::remux::ensure_sufficient_free_space(
+        temp_dir,
+        crate::remux::estimated_temp_space(source_bytes),
+    )?;
     let offset_secs = offset_ms as f64 / 1000.0;
     // `setts` adjusts packet timestamps (PTS+DTS) in the stream timebase (TB).
     // Using the subtitle-only bitstream filter keeps video/audio packets untouched.
     let setts_expr = format!("setts=ts=TS{offset_secs:+.6}/TB");
 
-    let output = Command::new(&ffmpeg)
+    let output = crate::tools::command(&ffmpeg)
         .arg("-v")
         .arg("error")
         .arg("-y")
@@ -541,22 +606,29 @@ pub fn shift_internal_subtitle_lossless(
         .arg("-map_chapters")
         .arg("0")
         .arg(&temp_output)
+        .arg("-map")
+        .arg(format!("0:s:{sub_stream_index}"))
+        .arg("-c:s")
+        .arg("copy")
+        .arg("-f")
+        .arg("framecrc")
+        .arg("pipe:1")
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("no se pudo ejecutar ffmpeg: {e}"))?;
+        .map_err(|e| {
+            tr!(
+                "no se pudo ejecutar ffmpeg: {e}",
+                "could not run ffmpeg: {e}"
+            )
+        })?;
 
-    let log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-    .trim()
-    .to_string();
+    let log = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
     if !output.status.success() {
         let _ = fs::remove_file(&temp_output);
-        return Err(format!(
+        return Err(tr!(
             "ffmpeg falló al desplazar el subtítulo interno (exit={}): {log}",
+            "ffmpeg failed to shift the internal subtitle (exit={}): {log}",
             output.status
         ));
     }
@@ -565,19 +637,33 @@ pub fn shift_internal_subtitle_lossless(
         Ok(meta) => meta,
         Err(e) => {
             let _ = fs::remove_file(&temp_output);
-            return Err(format!("el archivo temporal no existe: {e}"));
+            return Err(tr!(
+                "el archivo temporal no existe: {e}",
+                "the temporary file does not exist: {e}"
+            ));
         }
     };
     if temp_meta.len() == 0 {
         let _ = fs::remove_file(&temp_output);
-        return Err("el archivo temporal generado está vacío (0 bytes)".to_string());
+        return Err(ts!(
+            "el archivo temporal generado está vacío (0 bytes)",
+            "the temporary file is empty (0 bytes)"
+        )
+        .to_string());
     }
 
-    let shifted_cues = extract_internal_subtitle(&temp_output, sub_stream_index, tools)
-        .map(|doc| doc.cues.len())
-        .unwrap_or(0);
+    // Count shifted subtitle packets emitted by the single-pass `framecrc` output
+    // without re-reading the entire remuxed video file a second time.
+    let shifted_cues = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+        .count();
 
-    let backup_path = match safe_replace_video(video_path, &temp_output, keep_backup) {
+    let backup_path = match crate::fsutil::safe_replace_file(video_path, &temp_output, keep_backup)
+    {
         Ok(backup) => backup,
         Err(e) => {
             let _ = fs::remove_file(&temp_output);
@@ -585,11 +671,16 @@ pub fn shift_internal_subtitle_lossless(
         }
     };
 
-    let mut full_log = format!(
-        "Subtítulo interno {sub_stream_index} desplazado {offset_ms:+} ms mediante stream copy (vídeo/audio intactos)."
+    let mut full_log = tr!(
+        "Subtítulo interno {sub_stream_index} desplazado {offset_ms:+} ms mediante stream copy (vídeo/audio intactos).",
+        "Internal subtitle {sub_stream_index} shifted {offset_ms:+} ms by stream copy (video/audio untouched)."
     );
     if let Some(backup) = &backup_path {
-        full_log.push_str(&format!(" Copia de seguridad: {}", backup.display()));
+        full_log.push_str(&tr!(
+            " Copia de seguridad: {}",
+            " Backup: {}",
+            backup.display()
+        ));
     }
     if !log.is_empty() {
         full_log.push_str(&format!(" {log}"));
@@ -597,7 +688,11 @@ pub fn shift_internal_subtitle_lossless(
 
     Ok(SyncResult {
         output_path: video_path.to_path_buf(),
-        method: "ffmpeg stream copy + setts (subtítulo interno)".to_string(),
+        method: ts!(
+            "ffmpeg stream copy + setts (subtítulo interno)",
+            "ffmpeg stream copy + setts (internal subtitle)"
+        )
+        .to_string(),
         shifted_cues,
         log: full_log,
     })
@@ -621,44 +716,6 @@ fn build_video_temp_path(source: &Path) -> PathBuf {
     parent.join(format!(".{stem}.muxdesk.sync.tmp.{pid}.{nanos}.{ext}"))
 }
 
-fn build_backup_path(source: &Path) -> PathBuf {
-    let base = PathBuf::from(format!("{}.bak", source.display()));
-    if !base.exists() {
-        return base;
-    }
-    for n in 1..1000 {
-        let candidate = PathBuf::from(format!("{}.bak.{n}", source.display()));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    base
-}
-
-fn safe_replace_video(
-    original: &Path,
-    temp_output: &Path,
-    keep_backup: bool,
-) -> Result<Option<PathBuf>, String> {
-    let backup = build_backup_path(original);
-    fs::rename(original, &backup).map_err(|e| {
-        format!(
-            "no se pudo mover el original a backup {}: {e}",
-            backup.display()
-        )
-    })?;
-    if let Err(e) = fs::rename(temp_output, original) {
-        let _ = fs::rename(&backup, original);
-        return Err(format!("no se pudo instalar el archivo nuevo: {e}"));
-    }
-    if keep_backup {
-        Ok(Some(backup))
-    } else {
-        let _ = fs::remove_file(&backup);
-        Ok(None)
-    }
-}
-
 /// Invoke `alass` (if installed) to auto-align an external subtitle against a video/reference.
 pub fn auto_align_with_alass(
     video: &Path,
@@ -667,18 +724,19 @@ pub fn auto_align_with_alass(
     tools: &ToolAvailability,
 ) -> Result<SyncResult, String> {
     let Some(alass_bin) = &tools.alass.path else {
-        return Err(
-            "alass no está instalado. Instálalo (cargo install alass-cli) o usa --offset-ms <ms>."
-                .to_string(),
-        );
+        return Err(ts!(
+            "alass no está instalado. Instálalo (cargo install alass-cli) o usa --offset-ms <ms>.",
+            "alass is not installed. Install it (cargo install alass-cli) or use --offset-ms <ms>."
+        )
+        .to_string());
     };
 
-    let out = Command::new(alass_bin)
+    let out = crate::tools::command(alass_bin)
         .arg(video)
         .arg(subtitle)
         .arg(output)
         .output()
-        .map_err(|e| format!("error ejecutando alass: {e}"))?;
+        .map_err(|e| tr!("error ejecutando alass: {e}", "error running alass: {e}"))?;
 
     let log = format!(
         "{}{}",
@@ -689,7 +747,11 @@ pub fn auto_align_with_alass(
     .to_string();
 
     if !out.status.success() {
-        return Err(format!("alass falló (exit={}): {log}", out.status));
+        return Err(tr!(
+            "alass falló (exit={}): {log}",
+            "alass failed (exit={}): {log}",
+            out.status
+        ));
     }
 
     Ok(SyncResult {
@@ -721,8 +783,9 @@ pub fn propose_auto_align(
             Ok(proposal) => return Ok(proposal),
             Err(alass_err) => {
                 let mut proposal = propose_with_correlation(doc, waveform, max_search_ms)?;
-                proposal.notes = format!(
+                proposal.notes = tr!(
                     "alass no pudo completarse ({alass_err}); {}",
+                    "alass could not finish ({alass_err}); {}",
                     proposal.notes
                 );
                 return Ok(proposal);
@@ -758,12 +821,12 @@ fn propose_with_alass(
         });
     let tmp_output = std::env::temp_dir().join(format!("muxdesk_alass_{pid}_{nanos}.{ext}"));
 
-    let out = Command::new(&alass_bin)
+    let out = crate::tools::command(&alass_bin)
         .arg(video_path)
         .arg(source)
         .arg(&tmp_output)
         .output()
-        .map_err(|e| format!("error ejecutando alass: {e}"))?;
+        .map_err(|e| tr!("error ejecutando alass: {e}", "error running alass: {e}"))?;
     let log = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -773,7 +836,11 @@ fn propose_with_alass(
     .to_string();
     if !out.status.success() {
         let _ = fs::remove_file(&tmp_output);
-        return Err(format!("alass falló (exit={}): {log}", out.status));
+        return Err(tr!(
+            "alass falló (exit={}): {log}",
+            "alass failed (exit={}): {log}",
+            out.status
+        ));
     }
 
     let shifted_doc = parse_subtitle_file(&tmp_output);
@@ -785,7 +852,11 @@ fn propose_with_alass(
         deltas.push(shifted.start_ms.saturating_sub(original.start_ms));
     }
     if deltas.is_empty() {
-        return Err("alass no devolvió subtítulos alineados".to_string());
+        return Err(ts!(
+            "alass no devolvió subtítulos alineados",
+            "alass returned no aligned subtitles"
+        )
+        .to_string());
     }
 
     let offset_ms = median_i64(&deltas);
@@ -798,13 +869,15 @@ fn propose_with_alass(
     let log_snippet: String = log.chars().take(400).collect();
 
     let notes = if log_snippet.is_empty() {
-        format!(
+        tr!(
             "alass: {} cues analizados, desviación mediana {mad_ms} ms.",
+            "alass: {} cues analysed, median deviation {mad_ms} ms.",
             deltas.len()
         )
     } else {
-        format!(
+        tr!(
             "alass: {} cues analizados, desviación mediana {mad_ms} ms. {log_snippet}",
+            "alass: {} cues analysed, median deviation {mad_ms} ms. {log_snippet}",
             deltas.len()
         )
     };
@@ -823,11 +896,19 @@ fn propose_with_correlation(
     max_search_ms: i64,
 ) -> Result<AutoAlignProposal, String> {
     if waveform.sample_rate_hz == 0 {
-        return Err("la forma de onda tiene sample_rate_hz = 0".to_string());
+        return Err(ts!(
+            "la forma de onda tiene sample_rate_hz = 0",
+            "the waveform has sample_rate_hz = 0"
+        )
+        .to_string());
     }
     let n = waveform.peaks.len();
     if n == 0 {
-        return Err("la forma de onda está vacía; no se puede alinear.".to_string());
+        return Err(ts!(
+            "la forma de onda está vacía; no se puede alinear.",
+            "the waveform is empty; cannot align."
+        )
+        .to_string());
     }
 
     let hz = waveform.sample_rate_hz as f64;
@@ -923,23 +1004,40 @@ fn propose_with_correlation(
     let audio_active = audio_mask.iter().filter(|&&v| v > 0.0).count();
     let sub_active = subtitle_mask.iter().filter(|&&v| v > 0.0).count();
     let notes = if doc.cues.is_empty() {
-        "No hay subtítulos para correlacionar; desplazamiento propuesto 0 ms.".to_string()
+        ts!(
+            "No hay subtítulos para correlacionar; desplazamiento propuesto 0 ms.",
+            "No subtitles to correlate; proposed offset 0 ms."
+        )
+        .to_string()
     } else if audio_active == 0 {
-        "No se detectó actividad de habla en la forma de onda; desplazamiento propuesto 0 ms."
-            .to_string()
+        ts!(
+            "No se detectó actividad de habla en la forma de onda; desplazamiento propuesto 0 ms.",
+            "No speech activity found in the waveform; proposed offset 0 ms."
+        )
+        .to_string()
     } else if sub_active == 0 {
-        "Los subtítulos no caen dentro de la duración analizada del audio.".to_string()
+        ts!(
+            "Los subtítulos no caen dentro de la duración analizada del audio.",
+            "The subtitles fall outside the analysed audio."
+        )
+        .to_string()
     } else {
-        format!(
+        tr!(
             "Correlación de máscaras de actividad ({n} bins a {:.1} Hz): audio activo {audio_active} bins, subtítulos {sub_active} bins; lag óptimo {best_lag} bins (~{offset_ms:+} ms), similitud {:.3}.",
-            waveform.sample_rate_hz as f32, confidence
+            "Activity mask correlation ({n} bins at {:.1} Hz): active audio {audio_active} bins, subtitles {sub_active} bins; best lag {best_lag} bins (~{offset_ms:+} ms), similarity {:.3}.",
+            waveform.sample_rate_hz as f32,
+            confidence
         )
     };
 
     Ok(AutoAlignProposal {
         offset_ms,
         confidence,
-        method: "correlación de energía de audio (built-in)".to_string(),
+        method: ts!(
+            "correlación de energía de audio (built-in)",
+            "audio energy correlation (built-in)"
+        )
+        .to_string(),
         notes,
     })
 }
@@ -1056,9 +1154,11 @@ fn median_i64(values: &[i64]) -> i64 {
 
 fn require_ffmpeg(tools: &ToolAvailability) -> Result<PathBuf, String> {
     if !tools.ffmpeg.available {
-        return Err(
-            "ffmpeg no está instalado; instálalo para procesar/extraer subtítulos.".to_string(),
-        );
+        return Err(ts!(
+            "ffmpeg no está instalado; instálalo para procesar/extraer subtítulos.",
+            "ffmpeg is not installed; install it to process or extract subtitles."
+        )
+        .to_string());
     }
     Ok(tools
         .ffmpeg

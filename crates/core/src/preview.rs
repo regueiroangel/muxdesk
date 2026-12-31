@@ -1,8 +1,9 @@
 use crate::tools::ToolAvailability;
+use crate::{tr, ts};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,13 +30,25 @@ pub fn extract_preview_frame(
     cancel: Option<&AtomicBool>,
 ) -> Result<PreviewFrame, String> {
     if !tools.ffmpeg.available {
-        return Err("ffmpeg no está disponible en el sistema.".to_string());
+        return Err(ts!(
+            "ffmpeg no está disponible en el sistema.",
+            "ffmpeg is not available on this system."
+        )
+        .to_string());
     }
     if !video_path.is_file() {
-        return Err(format!("el vídeo no existe: {}", video_path.display()));
+        return Err(tr!(
+            "el vídeo no existe: {}",
+            "video does not exist: {}",
+            video_path.display()
+        ));
     }
     if is_cancelled(cancel) {
-        return Err("Operación cancelada por el usuario.".to_string());
+        return Err(ts!(
+            "Operación cancelada por el usuario.",
+            "Cancelled by the user."
+        )
+        .to_string());
     }
     let width = max_width.max(2);
     let ffmpeg = tools
@@ -47,18 +60,26 @@ pub fn extract_preview_frame(
     let attempt = |ts_ms: u64| -> Result<PreviewFrame, String> {
         let (status, stdout, stderr) = run_ffmpeg_frame(&ffmpeg, video_path, ts_ms, width, cancel)?;
         if is_cancelled(cancel) {
-            return Err("Operación cancelada por el usuario.".to_string());
+            return Err(ts!(
+                "Operación cancelada por el usuario.",
+                "Cancelled by the user."
+            )
+            .to_string());
         }
         if !status.success() || stdout.is_empty() {
             let stderr_text = String::from_utf8_lossy(&stderr);
             let reason = stderr_text.trim();
             return Err(if reason.is_empty() {
-                format!(
+                tr!(
                     "ffmpeg no devolvió ningún fotograma en {}s",
+                    "ffmpeg returned no frame at {}s",
                     format_seconds(ts_ms)
                 )
             } else {
-                format!("ffmpeg falló al extraer el fotograma: {reason}")
+                tr!(
+                    "ffmpeg falló al extraer el fotograma: {reason}",
+                    "ffmpeg failed to extract the frame: {reason}"
+                )
             });
         }
         parse_ppm_to_frame(&stdout, ts_ms)
@@ -68,7 +89,11 @@ pub fn extract_preview_frame(
         Ok(frame) => Ok(frame),
         Err(first_err) if timestamp_ms > 0 => {
             if is_cancelled(cancel) {
-                return Err("Operación cancelada por el usuario.".to_string());
+                return Err(ts!(
+                    "Operación cancelada por el usuario.",
+                    "Cancelled by the user."
+                )
+                .to_string());
             }
             // Seeking past the end of the stream yields no frame; fall back to the start.
             attempt(0).map_err(|_| first_err)
@@ -86,7 +111,7 @@ fn run_ffmpeg_frame(
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
     let seek = format_seconds(ts_ms);
     let filter = format!("scale='min({width},iw)':-2");
-    let mut child = Command::new(ffmpeg)
+    let mut child = crate::tools::command(ffmpeg)
         .args(["-v", "error", "-nostdin", "-ss", &seek, "-i"])
         .arg(video_path)
         .args([
@@ -107,16 +132,28 @@ fn run_ffmpeg_frame(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("no se pudo ejecutar {}: {e}", ffmpeg.display()))?;
+        .map_err(|e| {
+            tr!(
+                "no se pudo ejecutar {}: {e}",
+                "could not run {}: {e}",
+                ffmpeg.display()
+            )
+        })?;
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "no se pudo abrir la salida de ffmpeg".to_string())?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "no se pudo abrir la salida de error de ffmpeg".to_string())?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        ts!(
+            "no se pudo abrir la salida de ffmpeg",
+            "could not open ffmpeg output"
+        )
+        .to_string()
+    })?;
+    let mut stderr = child.stderr.take().ok_or_else(|| {
+        ts!(
+            "no se pudo abrir la salida de error de ffmpeg",
+            "could not open ffmpeg error output"
+        )
+        .to_string()
+    })?;
     // Drain both pipes concurrently so ffmpeg can never block on a full pipe.
     let stdout_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -144,7 +181,10 @@ fn run_ffmpeg_frame(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                wait_error = Some(format!("error esperando a ffmpeg: {e}"));
+                wait_error = Some(tr!(
+                    "error esperando a ffmpeg: {e}",
+                    "error waiting for ffmpeg: {e}"
+                ));
                 break None;
             }
         }
@@ -153,14 +193,22 @@ fn run_ffmpeg_frame(
     let stdout_bytes = stdout_handle.join().unwrap_or_default();
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
     if cancelled {
-        return Err("Operación cancelada por el usuario.".to_string());
+        return Err(ts!(
+            "Operación cancelada por el usuario.",
+            "Cancelled by the user."
+        )
+        .to_string());
     }
     if let Some(err) = wait_error {
         return Err(err);
     }
     match status {
         Some(status) => Ok((status, stdout_bytes, stderr_bytes)),
-        None => Err("ffmpeg terminó sin estado de salida.".to_string()),
+        None => Err(ts!(
+            "ffmpeg terminó sin estado de salida.",
+            "ffmpeg ended with no exit status."
+        )
+        .to_string()),
     }
 }
 
@@ -171,7 +219,7 @@ fn parse_ppm_to_frame(data: &[u8], timestamp_ms: u64) -> Result<PreviewFrame, St
         // Skip whitespace and comments.
         loop {
             if pos >= data.len() {
-                return Err("cabecera PPM incompleta.".to_string());
+                return Err(ts!("cabecera PPM incompleta.", "incomplete PPM header.").to_string());
             }
             let b = data[pos];
             if b.is_ascii_whitespace() {
@@ -191,41 +239,60 @@ fn parse_ppm_to_frame(data: &[u8], timestamp_ms: u64) -> Result<PreviewFrame, St
         tokens.push(&data[start..pos]);
     }
     if tokens[0] != b"P6" {
-        return Err("formato de imagen no soportado (se esperaba PPM P6).".to_string());
+        return Err(ts!(
+            "formato de imagen no soportado (se esperaba PPM P6).",
+            "unsupported image format (expected PPM P6)."
+        )
+        .to_string());
     }
     let width: u32 = std::str::from_utf8(tokens[1])
         .ok()
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| "ancho PPM inválido.".to_string())?;
+        .ok_or_else(|| ts!("ancho PPM inválido.", "invalid PPM width.").to_string())?;
     let height: u32 = std::str::from_utf8(tokens[2])
         .ok()
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| "alto PPM inválido.".to_string())?;
+        .ok_or_else(|| ts!("alto PPM inválido.", "invalid PPM height.").to_string())?;
     let maxval: u32 = std::str::from_utf8(tokens[3])
         .ok()
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| "maxval PPM inválido.".to_string())?;
+        .ok_or_else(|| ts!("maxval PPM inválido.", "invalid PPM maxval.").to_string())?;
     if width == 0 || height == 0 || maxval == 0 || maxval > 255 {
-        return Err("dimensiones o profundidad PPM inválidas.".to_string());
+        return Err(ts!(
+            "dimensiones o profundidad PPM inválidas.",
+            "invalid PPM dimensions or depth."
+        )
+        .to_string());
     }
     // Exactly one whitespace byte separates the header from the binary payload.
     if pos >= data.len() || !data[pos].is_ascii_whitespace() {
-        return Err("cabecera PPM mal terminada.".to_string());
+        return Err(ts!("cabecera PPM mal terminada.", "malformed PPM header.").to_string());
     }
     pos += 1;
 
     let pixel_count = (width as usize)
         .checked_mul(height as usize)
-        .ok_or_else(|| "dimensiones de imagen demasiado grandes.".to_string())?;
-    let expected_rgb = pixel_count
-        .checked_mul(3)
-        .ok_or_else(|| "dimensiones de imagen demasiado grandes.".to_string())?;
+        .ok_or_else(|| {
+            ts!(
+                "dimensiones de imagen demasiado grandes.",
+                "image dimensions too large."
+            )
+            .to_string()
+        })?;
+    let expected_rgb = pixel_count.checked_mul(3).ok_or_else(|| {
+        ts!(
+            "dimensiones de imagen demasiado grandes.",
+            "image dimensions too large."
+        )
+        .to_string()
+    })?;
     let payload = data
         .get(pos..)
-        .ok_or_else(|| "payload PPM ausente.".to_string())?;
+        .ok_or_else(|| ts!("payload PPM ausente.", "missing PPM payload.").to_string())?;
     if payload.len() < expected_rgb {
-        return Err(format!(
+        return Err(tr!(
             "payload PPM truncado: {} bytes (se esperaban {expected_rgb}).",
+            "truncated PPM payload: {} bytes (expected {expected_rgb}).",
             payload.len()
         ));
     }
@@ -253,13 +320,25 @@ pub fn extract_short_audio_preview(
     tools: &ToolAvailability,
 ) -> Result<PathBuf, String> {
     if !tools.ffmpeg.available {
-        return Err("ffmpeg no está disponible en el sistema.".to_string());
+        return Err(ts!(
+            "ffmpeg no está disponible en el sistema.",
+            "ffmpeg is not available on this system."
+        )
+        .to_string());
     }
     if !video_path.is_file() {
-        return Err(format!("el vídeo no existe: {}", video_path.display()));
+        return Err(tr!(
+            "el vídeo no existe: {}",
+            "video does not exist: {}",
+            video_path.display()
+        ));
     }
     if duration_ms == 0 {
-        return Err("la duración del preview debe ser mayor que 0.".to_string());
+        return Err(ts!(
+            "la duración del preview debe ser mayor que 0.",
+            "preview duration must be greater than 0."
+        )
+        .to_string());
     }
     let ffmpeg = tools
         .ffmpeg
@@ -274,7 +353,7 @@ pub fn extract_short_audio_preview(
         .unwrap_or(0);
     let out_path = dir.join(format!("muxdesk-audio-{pid}-{stamp}.wav"));
 
-    let status = Command::new(&ffmpeg)
+    let status = crate::tools::command(&ffmpeg)
         .args([
             "-y",
             "-v",
@@ -301,23 +380,44 @@ pub fn extract_short_audio_preview(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("no se pudo ejecutar {}: {e}", ffmpeg.display()))?;
+        .map_err(|e| {
+            tr!(
+                "no se pudo ejecutar {}: {e}",
+                "could not run {}: {e}",
+                ffmpeg.display()
+            )
+        })?;
 
     if !status.status.success() {
         let _ = fs::remove_file(&out_path);
         let stderr = String::from_utf8_lossy(&status.stderr);
         let reason = stderr.trim();
         return Err(if reason.is_empty() {
-            "ffmpeg falló al exportar el preview de audio.".to_string()
+            ts!(
+                "ffmpeg falló al exportar el preview de audio.",
+                "ffmpeg failed to export the audio preview."
+            )
+            .to_string()
         } else {
-            format!("ffmpeg falló al exportar el preview de audio: {reason}")
+            tr!(
+                "ffmpeg falló al exportar el preview de audio: {reason}",
+                "ffmpeg failed to export the audio preview: {reason}"
+            )
         });
     }
-    let meta =
-        fs::metadata(&out_path).map_err(|e| format!("no se generó el preview de audio: {e}"))?;
+    let meta = fs::metadata(&out_path).map_err(|e| {
+        tr!(
+            "no se generó el preview de audio: {e}",
+            "the audio preview was not created: {e}"
+        )
+    })?;
     if meta.len() == 0 {
         let _ = fs::remove_file(&out_path);
-        return Err("el preview de audio generado está vacío.".to_string());
+        return Err(ts!(
+            "el preview de audio generado está vacío.",
+            "the audio preview is empty."
+        )
+        .to_string());
     }
     Ok(out_path)
 }
@@ -328,34 +428,42 @@ pub fn extract_short_audio_preview(
 /// `ffplay` is unavailable or playback fails.
 pub fn play_short_preview_external(audio_path: &Path) -> Result<(), String> {
     if !audio_path.is_file() {
-        return Err(format!(
+        return Err(tr!(
             "el archivo de preview no existe: {}",
+            "preview file does not exist: {}",
             audio_path.display()
         ));
     }
     let Some(ffplay) = crate::tools::find_in_path("ffplay") else {
-        return Err(
-            "ffplay no está instalado en PATH; instala ffmpeg completo para escuchar previews."
-                .to_string(),
-        );
+        return Err(ts!(
+            "ffplay no está instalado en PATH; instala ffmpeg completo para escuchar previews.",
+            "ffplay is not on PATH; install full ffmpeg to listen to previews."
+        )
+        .to_string());
     };
-    let output = Command::new(&ffplay)
+    let output = crate::tools::command(&ffplay)
         .args(["-nodisp", "-autoexit", "-loglevel", "error"])
         .arg(audio_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("no se pudo ejecutar {}: {e}", ffplay.display()))?;
+        .map_err(|e| {
+            tr!(
+                "no se pudo ejecutar {}: {e}",
+                "could not run {}: {e}",
+                ffplay.display()
+            )
+        })?;
     if output.status.success() {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let reason = stderr.trim();
         Err(if reason.is_empty() {
-            "ffplay terminó con error.".to_string()
+            ts!("ffplay terminó con error.", "ffplay ended with an error.").to_string()
         } else {
-            format!("ffplay falló: {reason}")
+            tr!("ffplay falló: {reason}", "ffplay failed: {reason}")
         })
     }
 }
@@ -363,8 +471,9 @@ pub fn play_short_preview_external(audio_path: &Path) -> Result<(), String> {
 fn preview_temp_dir() -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join("muxdesk-previews");
     fs::create_dir_all(&dir).map_err(|e| {
-        format!(
+        tr!(
             "no se pudo crear el directorio temporal {}: {e}",
+            "could not create temporary directory {}: {e}",
             dir.display()
         )
     })?;
@@ -395,64 +504,67 @@ pub fn format_timecode(ms: u64) -> String {
 pub fn parse_timecode(s: &str) -> Result<u64, String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
-        return Err("timecode vacío.".to_string());
+        return Err(ts!("timecode vacío.", "empty timecode.").to_string());
     }
     let lower = trimmed.to_ascii_lowercase();
     if let Some(ms_part) = lower.strip_suffix("ms") {
         let value: f64 = ms_part
             .trim()
             .parse()
-            .map_err(|_| format!("timecode inválido: '{s}'"))?;
+            .map_err(|_| tr!("timecode inválido: '{s}'", "invalid timecode: '{s}'"))?;
         return milliseconds_from_f64(value, s);
     }
     if let Some(secs_part) = lower.strip_suffix('s') {
         let value: f64 = secs_part
             .trim()
             .parse()
-            .map_err(|_| format!("timecode inválido: '{s}'"))?;
+            .map_err(|_| tr!("timecode inválido: '{s}'", "invalid timecode: '{s}'"))?;
         return milliseconds_from_f64(value * 1000.0, s);
     }
     let parts: Vec<&str> = trimmed.split(':').collect();
     if parts.len() > 3 {
-        return Err(format!("timecode inválido: '{s}'"));
+        return Err(tr!("timecode inválido: '{s}'", "invalid timecode: '{s}'"));
     }
     let mut total_ms = 0.0f64;
     if parts.len() == 1 {
         let secs: f64 = parts[0]
             .trim()
             .parse()
-            .map_err(|_| format!("timecode inválido: '{s}'"))?;
+            .map_err(|_| tr!("timecode inválido: '{s}'", "invalid timecode: '{s}'"))?;
         total_ms = secs * 1000.0;
     } else {
         let last = parts.len() - 1;
         for (idx, part) in parts.iter().enumerate() {
             let piece = part.trim();
             if piece.is_empty() {
-                return Err(format!("timecode inválido: '{s}'"));
+                return Err(tr!("timecode inválido: '{s}'", "invalid timecode: '{s}'"));
             }
             if idx == last {
                 let secs: f64 = piece
                     .parse()
-                    .map_err(|_| format!("timecode inválido: '{s}'"))?;
+                    .map_err(|_| tr!("timecode inválido: '{s}'", "invalid timecode: '{s}'"))?;
                 if !(0.0..60.0).contains(&secs) {
-                    return Err(format!("segundos fuera de rango en '{s}'"));
+                    return Err(tr!(
+                        "segundos fuera de rango en '{s}'",
+                        "seconds out of range in '{s}'"
+                    ));
                 }
                 total_ms += secs * 1000.0;
             } else {
                 let unit: u64 = piece
                     .parse()
-                    .map_err(|_| format!("timecode inválido: '{s}'"))?;
+                    .map_err(|_| tr!("timecode inválido: '{s}'", "invalid timecode: '{s}'"))?;
                 let multiplier = match (parts.len(), idx) {
                     (2, 0) => 60_000,
                     (3, 0) => 3_600_000,
                     (3, 1) => 60_000,
-                    _ => return Err(format!("timecode inválido: '{s}'")),
+                    _ => return Err(tr!("timecode inválido: '{s}'", "invalid timecode: '{s}'")),
                 };
                 total_ms += (unit as f64) * (multiplier as f64);
             }
         }
         if parts.len() == 3 && parts[0].trim().is_empty() {
-            return Err(format!("timecode inválido: '{s}'"));
+            return Err(tr!("timecode inválido: '{s}'", "invalid timecode: '{s}'"));
         }
     }
     milliseconds_from_f64(total_ms, s)
@@ -460,7 +572,10 @@ pub fn parse_timecode(s: &str) -> Result<u64, String> {
 
 fn milliseconds_from_f64(value: f64, original: &str) -> Result<u64, String> {
     if !value.is_finite() || value < 0.0 {
-        return Err(format!("timecode inválido: '{original}'"));
+        return Err(tr!(
+            "timecode inválido: '{original}'",
+            "invalid timecode: '{original}'"
+        ));
     }
     Ok(value.round() as u64)
 }

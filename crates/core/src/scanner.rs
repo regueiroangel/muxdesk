@@ -1,7 +1,7 @@
 use crate::cache::MetadataCache;
-use crate::matcher::match_external_subtitles;
+use crate::matcher::ExternalSubtitleIndex;
 use crate::model::{MediaFile, is_supported_subtitle_ext, is_supported_video_ext};
-use crate::parser::inspect_media_file;
+use crate::parser::inspect_media_file_with_meta;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -124,7 +124,7 @@ pub fn scan_directory(
     videos.sort_by(|a, b| a.path.cmp(&b.path));
     let total = videos.len();
 
-    // First resolve cache hits sequentially (SQLite Connection is !Sync, super fast ~0.02ms/row)
+    // First resolve cache hits sequentially
     let mut cached_files = Vec::new();
     let mut misses = Vec::new();
     let mut cache_hits = 0usize;
@@ -157,8 +157,13 @@ pub fn scan_directory(
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return None;
         }
-        let res = inspect_media_file(&v.path, options.allow_ffprobe_fallback)
-            .map_err(|err| (v.path.clone(), err));
+        let res = inspect_media_file_with_meta(
+            &v.path,
+            v.size_bytes,
+            v.mtime_secs,
+            options.allow_ffprobe_fallback,
+        )
+        .map_err(|err| (v.path.clone(), err));
         let done = processed.fetch_add(1, Ordering::Relaxed) + 1;
         let should_emit = total <= 50
             || done == cache_hits + 1
@@ -208,7 +213,7 @@ pub fn scan_directory(
         }
     }
 
-    // Persist all fresh parses in a single SQLite transaction (1 fsync instead of N).
+    // Persist all fresh parses in one write.
     if !newly_parsed.is_empty() {
         if let Some(db) = cache {
             let _ = db.put_batch_owned(&newly_parsed);
@@ -216,9 +221,12 @@ pub fn scan_directory(
         files.extend(newly_parsed);
     }
 
-    // Pair external subtitles to every discovered video file
-    for media in &mut files {
-        media.external_subtitles = match_external_subtitles(&media.path, &external_subs);
+    // Pair external subtitles to every discovered video file using a directory index.
+    if !external_subs.is_empty() {
+        let sub_index = ExternalSubtitleIndex::new(&external_subs);
+        for media in &mut files {
+            media.external_subtitles = sub_index.match_for(&media.path);
+        }
     }
 
     files.sort_by(|a, b| a.path.cmp(&b.path));

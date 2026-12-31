@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=muxdesk
+GenericName=Video track workshop
+GenericName[es]=Taller de pistas de vídeo
+Comment=See which videos your devices play directly and clean their tracks without re-encoding
+Comment[es]=Mira qué vídeos se reproducen directamente y limpia sus pistas sin recodificar
+Exec=muxdesk-gui %f
+Icon=muxdesk
+Terminal=false
+Categories=AudioVideo;Video;
+MimeType=inode/directory;
+StartupWMClass=muxdesk

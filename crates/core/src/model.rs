@@ -1,3 +1,4 @@
+use crate::ts;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -62,12 +63,16 @@ pub enum ParserSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrackFlags {
     pub default: bool,
     pub forced: bool,
     pub enabled: bool,
     pub commentary: bool,
     pub hearing_impaired: bool,
+    pub visual_impaired: bool,
+    pub original: bool,
+    pub dub: bool,
 }
 
 impl Default for TrackFlags {
@@ -78,6 +83,29 @@ impl Default for TrackFlags {
             enabled: true,
             commentary: false,
             hearing_impaired: false,
+            visual_impaired: false,
+            original: false,
+            dub: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromaFormat {
+    Monochrome,
+    Yuv420,
+    Yuv422,
+    Yuv444,
+}
+
+impl ChromaFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Monochrome => "4:0:0",
+            Self::Yuv420 => "4:2:0",
+            Self::Yuv422 => "4:2:2",
+            Self::Yuv444 => "4:4:4",
         }
     }
 }
@@ -96,6 +124,8 @@ pub struct VideoTrack {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub bit_depth: Option<u8>,
+    #[serde(default)]
+    pub chroma: Option<ChromaFormat>,
     pub hdr: bool,
     pub fps: Option<f32>,
     /// ISO 639-2 lowercase language code (e.g. `jpn`, `spa`, `glg`, `und`).
@@ -208,6 +238,10 @@ pub struct MediaFile {
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub external_subtitles: Vec<ExternalSubtitle>,
+    #[serde(default)]
+    pub chapter_count: Option<u32>,
+    #[serde(default)]
+    pub attachment_count: Option<u32>,
     pub parser_source: ParserSource,
     pub parse_warning: Option<String>,
 }
@@ -263,6 +297,58 @@ impl MediaFile {
     }
 }
 
+/// Spanish display name for a language code; unknown codes are shown as they are.
+pub fn language_name(code: &str) -> String {
+    match normalize_language(code).as_str() {
+        "und" => ts!("Sin idioma", "No language").to_string(),
+        "spa" => ts!("Español", "Spanish").to_string(),
+        "eng" => ts!("Inglés", "English").to_string(),
+        "jpn" => ts!("Japonés", "Japanese").to_string(),
+        "glg" => ts!("Gallego", "Galician").to_string(),
+        "rus" => ts!("Ruso", "Russian").to_string(),
+        "fra" => ts!("Francés", "French").to_string(),
+        "deu" => ts!("Alemán", "German").to_string(),
+        "ita" => ts!("Italiano", "Italian").to_string(),
+        "por" => ts!("Portugués", "Portuguese").to_string(),
+        "cat" => ts!("Catalán", "Catalan").to_string(),
+        "eus" => ts!("Euskera", "Basque").to_string(),
+        "kor" => ts!("Coreano", "Korean").to_string(),
+        "zho" => ts!("Chino", "Chinese").to_string(),
+        "ara" => ts!("Árabe", "Arabic").to_string(),
+        "nld" => ts!("Neerlandés", "Dutch").to_string(),
+        "pol" => ts!("Polaco", "Polish").to_string(),
+        "dan" => ts!("Danés", "Danish").to_string(),
+        "swe" => ts!("Sueco", "Swedish").to_string(),
+        "nor" => ts!("Noruego", "Norwegian").to_string(),
+        "fin" => ts!("Finés", "Finnish").to_string(),
+        "tur" => ts!("Turco", "Turkish").to_string(),
+        "hin" => ts!("Hindi", "Hindi").to_string(),
+        "ces" => ts!("Checo", "Czech").to_string(),
+        "ell" => ts!("Griego", "Greek").to_string(),
+        "ron" => ts!("Rumano", "Romanian").to_string(),
+        "hun" => ts!("Húngaro", "Hungarian").to_string(),
+        "ukr" => ts!("Ucraniano", "Ukrainian").to_string(),
+        "heb" => ts!("Hebreo", "Hebrew").to_string(),
+        "tha" => ts!("Tailandés", "Thai").to_string(),
+        "vie" => ts!("Vietnamita", "Vietnamese").to_string(),
+        "ind" => ts!("Indonesio", "Indonesian").to_string(),
+        "slk" => ts!("Eslovaco", "Slovak").to_string(),
+        "hrv" => ts!("Croata", "Croatian").to_string(),
+        "msa" => ts!("Malayo", "Malay").to_string(),
+        "slv" => ts!("Esloveno", "Slovenian").to_string(),
+        "srp" => ts!("Serbio", "Serbian").to_string(),
+        "bul" => ts!("Búlgaro", "Bulgarian").to_string(),
+        "lit" => ts!("Lituano", "Lithuanian").to_string(),
+        "lav" => ts!("Letón", "Latvian").to_string(),
+        "est" => ts!("Estonio", "Estonian").to_string(),
+        "isl" => ts!("Islandés", "Icelandic").to_string(),
+        "fas" => ts!("Persa", "Persian").to_string(),
+        "tam" => "Tamil".to_string(),
+        "tel" => "Telugu".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
 /// Normalize an ISO 639-1, ISO 639-2/B, ISO 639-2/T, BCP-47 tag, or common name
 /// into a lowercase 3-letter ISO 639-2/T code (defaulting to `"und"`).
 pub fn normalize_language(raw: &str) -> String {
@@ -293,7 +379,7 @@ pub fn normalize_language(raw: &str) -> String {
         "nl" | "dut" | "nld" | "dutch" => "nld".to_string(),
         "pl" | "pol" | "polish" => "pol".to_string(),
         "sv" | "swe" | "swedish" => "swe".to_string(),
-        "no" | "nor" | "nob" | "nno" => "nor".to_string(),
+        "no" | "nb" | "nn" | "nor" | "nob" | "nno" => "nor".to_string(),
         "fi" | "fin" => "fin".to_string(),
         "da" | "dan" => "dan".to_string(),
         "tr" | "tur" => "tur".to_string(),
@@ -307,7 +393,20 @@ pub fn normalize_language(raw: &str) -> String {
         "th" | "tha" => "tha".to_string(),
         "vi" | "vie" => "vie".to_string(),
         "id" | "ind" => "ind".to_string(),
-        other if other.len() == 3 && other.chars().all(|c| c.is_ascii_alphabetic()) => {
+        "sk" | "slo" | "slk" => "slk".to_string(),
+        "hr" | "hrv" => "hrv".to_string(),
+        "ms" | "may" | "msa" => "msa".to_string(),
+        "sl" | "slv" => "slv".to_string(),
+        "sr" | "srp" => "srp".to_string(),
+        "bg" | "bul" => "bul".to_string(),
+        "lt" | "lit" => "lit".to_string(),
+        "lv" | "lav" => "lav".to_string(),
+        "et" | "est" => "est".to_string(),
+        "is" | "ice" | "isl" => "isl".to_string(),
+        "fa" | "per" | "fas" => "fas".to_string(),
+        "ta" | "tam" => "tam".to_string(),
+        "te" | "tel" => "tel".to_string(),
+        other if matches!(other.len(), 2 | 3) && other.chars().all(|c| c.is_ascii_alphabetic()) => {
             other.to_string()
         }
         _ => "und".to_string(),

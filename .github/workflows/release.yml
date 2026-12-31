@@ -1,0 +1,111 @@
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --no-progress -y
+      - run: cargo test --workspace --locked
+
+  linux:
+    # Oldest supported image, so the desktop app runs on glibc 2.35 and later.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+      - name: Desktop app
+        run: cargo build --release --locked -p muxdesk-app
+      - name: Static command line for servers
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          cargo build --release --locked -p muxdesk-cli --target x86_64-unknown-linux-musl
+          cargo build --release --locked -p muxdesk-cli --target aarch64-unknown-linux-musl
+      - name: Start each command line build
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user-static
+          target/x86_64-unknown-linux-musl/release/muxdesk profiles
+          qemu-aarch64-static target/aarch64-unknown-linux-musl/release/muxdesk profiles
+      - name: Package
+        run: |
+          v=$(cargo pkgid -p muxdesk-cli | sed 's/.*[#@]//')
+          mkdir out
+          d=muxdesk-$v-linux-x86_64; mkdir $d
+          cp target/release/muxdesk-gui target/x86_64-unknown-linux-musl/release/muxdesk $d/
+          cp packaging/linux/* assets/icon/muxdesk.svg assets/icon/muxdesk-512.png README.md README.es.md LICENSE $d/
+          cp -r rules profiles $d/
+          tar czf out/$d.tar.gz $d
+          for a in x86_64 aarch64; do
+            d=muxdesk-cli-$v-linux-$a; mkdir $d
+            cp target/$a-unknown-linux-musl/release/muxdesk docs/server.md LICENSE $d/
+            cp -r rules profiles $d/
+            tar czf out/$d.tar.gz $d
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: out/*
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked --workspace
+        env:
+          # Do not depend on the Visual C++ runtime being installed.
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Package
+        shell: bash
+        run: |
+          v=$(cargo pkgid -p muxdesk-cli | sed 's/.*[#@]//')
+          target/release/muxdesk.exe profiles
+          d=muxdesk-$v-windows-x86_64; mkdir -p out $d
+          cp target/release/muxdesk-gui.exe target/release/muxdesk.exe README.md README.es.md LICENSE $d/
+          cp -r rules profiles $d/
+          7z a out/$d.zip $d
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" out/* --title "muxdesk ${GITHUB_REF_NAME#v}" --notes-file docs/release-notes.md

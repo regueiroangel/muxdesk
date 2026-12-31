@@ -1,6 +1,8 @@
 pub mod cache;
 pub mod clip;
 pub mod directplay;
+mod fsutil;
+pub mod i18n;
 pub mod jellyfin;
 pub mod matcher;
 pub mod model;
@@ -19,7 +21,7 @@ pub use clip::{
 };
 pub use directplay::{
     CompatReason, CompatStatus, DirectPlayProfile, DirectPlayReport, ReasonCategory,
-    builtin_profiles, evaluate_directplay, find_profile, load_profile_from_file,
+    VideoCodecLimit, builtin_profiles, evaluate_directplay, find_profile, load_profile_from_file,
 };
 pub use jellyfin::{
     JellyfinConfig, jellyfin_config_path, load_jellyfin_config, save_jellyfin_config,
@@ -27,9 +29,9 @@ pub use jellyfin::{
 };
 pub use matcher::{EpisodeKey, extract_episode_key, match_external_subtitles};
 pub use model::{
-    Attachment, AudioTrack, ContainerKind, ExternalSubtitle, MediaFile, ParserSource,
+    Attachment, AudioTrack, ChromaFormat, ContainerKind, ExternalSubtitle, MediaFile, ParserSource,
     SubtitleTrack, TrackFlags, VideoTrack, format_bytes, format_channels, format_duration,
-    normalize_language,
+    language_name, normalize_language,
 };
 pub use parser::inspect_media_file;
 pub use preview::{

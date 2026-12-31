@@ -1,10 +1,11 @@
 use crate::tools::ToolAvailability;
+use crate::{tr, ts};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::UNIX_EPOCH;
@@ -46,10 +47,11 @@ impl WaveformData {
 
 fn require_ffmpeg(tools: &ToolAvailability) -> Result<PathBuf, String> {
     if !tools.ffmpeg.available {
-        return Err(
-            "ffmpeg no está instalado; instálalo para extraer la forma de onda de audio."
-                .to_string(),
-        );
+        return Err(ts!(
+            "ffmpeg no está instalado; instálalo para extraer la forma de onda de audio.",
+            "ffmpeg is not installed; install it to extract the audio waveform."
+        )
+        .to_string());
     }
     Ok(tools
         .ffmpeg
@@ -76,16 +78,22 @@ pub fn extract_waveform(
     on_progress: Option<&(dyn Fn(f32) + Send + Sync)>,
 ) -> Result<WaveformData, String> {
     if peaks_per_sec == 0 {
-        return Err("peaks_per_sec debe ser mayor que 0.".to_string());
+        return Err(ts!(
+            "peaks_per_sec debe ser mayor que 0.",
+            "peaks_per_sec must be greater than 0."
+        )
+        .to_string());
     }
     if peaks_per_sec > PCM_SAMPLE_RATE_HZ {
-        return Err(format!(
-            "peaks_per_sec no puede superar {PCM_SAMPLE_RATE_HZ} Hz."
+        return Err(tr!(
+            "peaks_per_sec no puede superar {PCM_SAMPLE_RATE_HZ} Hz.",
+            "peaks_per_sec cannot exceed {PCM_SAMPLE_RATE_HZ} Hz."
         ));
     }
     if !video_path.exists() {
-        return Err(format!(
+        return Err(tr!(
             "no existe el archivo de vídeo: {}",
+            "video file does not exist: {}",
             video_path.display()
         ));
     }
@@ -99,7 +107,7 @@ pub fn extract_waveform(
         cb(0.0);
     }
 
-    let mut child = Command::new(&ffmpeg)
+    let mut child = crate::tools::command(&ffmpeg)
         .arg("-v")
         .arg("error")
         .arg("-i")
@@ -120,12 +128,20 @@ pub fn extract_waveform(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("no se pudo ejecutar ffmpeg: {e}"))?;
+        .map_err(|e| {
+            tr!(
+                "no se pudo ejecutar ffmpeg: {e}",
+                "could not run ffmpeg: {e}"
+            )
+        })?;
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "no se pudo abrir la salida de ffmpeg".to_string())?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        ts!(
+            "no se pudo abrir la salida de ffmpeg",
+            "could not open ffmpeg output"
+        )
+        .to_string()
+    })?;
     let stderr = child.stderr.take();
     let stderr_thread = thread::spawn(move || {
         let mut text = String::new();
@@ -163,7 +179,10 @@ pub fn extract_waveform(
                 let _ = child.wait();
                 let stderr_text = stderr_thread.join().unwrap_or_default();
                 let _ = stderr_text;
-                return Err(format!("error leyendo la salida de audio de ffmpeg: {e}"));
+                return Err(tr!(
+                    "error leyendo la salida de audio de ffmpeg: {e}",
+                    "error reading ffmpeg audio output: {e}"
+                ));
             }
         };
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -221,18 +240,26 @@ pub fn extract_waveform(
         let _ = child.wait();
         drop(stdout);
         let _ = stderr_thread.join();
-        return Err("extracción de forma de onda cancelada".to_string());
+        return Err(ts!(
+            "extracción de forma de onda cancelada",
+            "waveform extraction cancelled"
+        )
+        .to_string());
     }
 
     drop(stdout);
-    let status = child
-        .wait()
-        .map_err(|e| format!("error esperando a ffmpeg: {e}"))?;
+    let status = child.wait().map_err(|e| {
+        tr!(
+            "error esperando a ffmpeg: {e}",
+            "error waiting for ffmpeg: {e}"
+        )
+    })?;
     let stderr_text = stderr_thread.join().unwrap_or_default().trim().to_string();
 
     if !status.success() {
-        return Err(format!(
-            "ffmpeg falló al extraer el audio (exit={status}): {stderr_text}"
+        return Err(tr!(
+            "ffmpeg falló al extraer el audio (exit={status}): {stderr_text}",
+            "ffmpeg failed to extract the audio (exit={status}): {stderr_text}"
         ));
     }
 
@@ -366,15 +393,17 @@ pub fn load_cached_waveform(
 pub fn save_cached_waveform(video_path: &Path, data: &WaveformData) -> Result<PathBuf, String> {
     let target = cached_waveform_path(video_path, data.audio_stream_index, data.sample_rate_hz)
         .ok_or_else(|| {
-            format!(
+            tr!(
                 "no se pudo calcular la clave de caché para {}",
+                "could not compute the cache key for {}",
                 video_path.display()
             )
         })?;
     let dir = waveform_cache_dir();
     fs::create_dir_all(&dir).map_err(|e| {
-        format!(
+        tr!(
             "no se pudo crear el directorio de caché {}: {e}",
+            "could not create cache directory {}: {e}",
             dir.display()
         )
     })?;
@@ -386,11 +415,17 @@ pub fn save_cached_waveform(video_path: &Path, data: &WaveformData) -> Result<Pa
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     let tmp = dir.join(format!(".{pid}.{nanos}.waveform.tmp"));
-    fs::write(&tmp, &encoded).map_err(|e| format!("no se pudo escribir la caché temporal: {e}"))?;
+    fs::write(&tmp, &encoded).map_err(|e| {
+        tr!(
+            "no se pudo escribir la caché temporal: {e}",
+            "could not write the temporary cache: {e}"
+        )
+    })?;
     if let Err(e) = fs::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "no se pudo instalar la caché de forma de onda: {e}"
+        return Err(tr!(
+            "no se pudo instalar la caché de forma de onda: {e}",
+            "could not install the waveform cache: {e}"
         ));
     }
     Ok(target)
@@ -416,10 +451,18 @@ fn decode_waveform_cache(
     expected_peaks_per_sec: u32,
 ) -> Result<WaveformData, String> {
     if bytes.len() < 25 || &bytes[..4] != CACHE_MAGIC {
-        return Err("cabecera de caché de forma de onda inválida".to_string());
+        return Err(ts!(
+            "cabecera de caché de forma de onda inválida",
+            "invalid waveform cache header"
+        )
+        .to_string());
     }
     if bytes[4] != CACHE_VERSION {
-        return Err("versión de caché de forma de onda no soportada".to_string());
+        return Err(ts!(
+            "versión de caché de forma de onda no soportada",
+            "unsupported waveform cache version"
+        )
+        .to_string());
     }
     let duration_ms = u64::from_le_bytes(bytes[5..13].try_into().unwrap());
     let sample_rate_hz = u32::from_le_bytes(bytes[13..17].try_into().unwrap());
@@ -427,24 +470,36 @@ fn decode_waveform_cache(
     let count = u32::from_le_bytes(bytes[21..25].try_into().unwrap()) as usize;
 
     if sample_rate_hz != expected_peaks_per_sec || audio_stream_index != expected_stream_index {
-        return Err("la caché no coincide con los parámetros solicitados".to_string());
+        return Err(ts!(
+            "la caché no coincide con los parámetros solicitados",
+            "the cache does not match the requested parameters"
+        )
+        .to_string());
     }
     let expected_len = 25usize
         .checked_add(
             count
                 .checked_mul(4)
-                .ok_or_else(|| "caché demasiado grande".to_string())?,
+                .ok_or_else(|| ts!("caché demasiado grande", "cache too large").to_string())?,
         )
-        .ok_or_else(|| "caché demasiado grande".to_string())?;
+        .ok_or_else(|| ts!("caché demasiado grande", "cache too large").to_string())?;
     if bytes.len() != expected_len {
-        return Err("tamaño de caché de forma de onda inválido".to_string());
+        return Err(ts!(
+            "tamaño de caché de forma de onda inválido",
+            "invalid waveform cache size"
+        )
+        .to_string());
     }
 
     let mut peaks = Vec::with_capacity(count);
     for chunk in bytes[25..].as_chunks::<4>().0 {
         let value = f32::from_le_bytes(*chunk);
         if !value.is_finite() {
-            return Err("caché contiene valores no finitos".to_string());
+            return Err(ts!(
+                "caché contiene valores no finitos",
+                "cache contains non-finite values"
+            )
+            .to_string());
         }
         peaks.push(value.clamp(0.0, 1.0));
     }

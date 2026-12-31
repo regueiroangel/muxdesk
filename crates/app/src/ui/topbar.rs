@@ -1,239 +1,208 @@
-use crate::state::{AppState, StatusFilter};
-use crate::ui::{ACCENT_VIOLET, BG_CARD, COLOR_ERR, COLOR_OK, COLOR_WARN, TEXT_MUTED};
-use eframe::egui::{self, Color32, RichText};
-use std::path::PathBuf;
+use crate::state::AppState;
+use crate::ui::elide_middle;
+use eframe::egui::{self, Align, Layout, RichText};
+use muxdesk_core::{i18n::Lang, ts};
+use tokito_ui::components::{
+    ActionSize, ActionVariant, Button, DropdownMenu, MenuItem, TooltipExt,
+};
+use tokito_ui::icons::ph;
 
-pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
-    egui::Panel::top("muxdesk_topbar")
-        .resizable(false)
-        .frame(
-            egui::Frame::new()
-                .fill(crate::ui::BG_PANEL)
-                .inner_margin(egui::Margin::symmetric(12, 8)),
-        )
-        .show(ui, |ui| {
-            // Row 1: Brand + Folder bar + Profile selector
-            ui.horizontal(|ui| {
-                egui::Frame::new()
-                    .fill(ACCENT_VIOLET)
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("M").strong().color(Color32::WHITE));
-                    });
-                ui.label(RichText::new("muxdesk").size(17.0).strong());
-                ui.separator();
-
-                // Folder path bar
-                let path_resp = ui.add(
-                    egui::TextEdit::singleline(&mut state.folder_input)
-                        .hint_text("Ruta de carpeta o arrastra una carpeta aquí...")
-                        .desired_width(310.0),
-                );
-                if path_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let p = PathBuf::from(state.folder_input.trim());
-                    state.start_scan(p);
-                }
-
-                if ui
-                    .button("Abrir carpeta…")
-                    .on_hover_text("Ctrl+O")
-                    .clicked()
-                {
-                    state.start_folder_picker();
-                }
-
-                if state.is_scanning {
-                    if ui
-                        .button(RichText::new("Cancelar escaneo").color(COLOR_WARN))
-                        .clicked()
-                    {
-                        state.cancel_scan();
-                    }
-                } else if ui
-                    .button("Refrescar")
-                    .on_hover_text("F5 / Ctrl+R")
-                    .clicked()
-                    && let Some(dir) = state.current_folder.clone()
-                {
-                    state.start_scan(dir);
-                }
-
-                ui.separator();
-
-                // DirectPlay Profile Selector
-                ui.label(RichText::new("DirectPlay X-Ray:").color(TEXT_MUTED));
-                let current_name = state.active_profile().name.clone();
-                let mut changed_profile = false;
-                egui::ComboBox::from_id_salt("dp_profile_combo")
-                    .selected_text(current_name)
-                    .width(235.0)
-                    .show_ui(ui, |ui| {
-                        for (idx, prof) in state.profiles.iter().enumerate() {
-                            if ui
-                                .selectable_value(&mut state.selected_profile_idx, idx, &prof.name)
-                                .changed()
-                            {
-                                changed_profile = true;
-                            }
-                        }
-                    });
-                if changed_profile {
-                    state.reevaluate_all_directplay();
-                }
-
-                if ui
-                    .button("+ Perfil TOML")
-                    .on_hover_text("Cargar perfil DirectPlay personalizado desde TOML o JSON")
-                    .clicked()
-                {
-                    state.start_load_profile_dialog();
-                }
-            });
-
-            ui.add_space(4.0);
-
-            // Row 2: Instant search + Status filter pills + Scan progress
-            ui.horizontal(|ui| {
-                let search_edit = ui.add(
-                    egui::TextEdit::singleline(&mut state.search_query)
-                        .hint_text("Filtrar por nombre, códec, idioma… (Ctrl+F)")
-                        .desired_width(280.0),
-                );
-                if state.focus_search {
-                    search_edit.request_focus();
-                    state.focus_search = false;
-                }
-                if !state.search_query.is_empty() && ui.small_button("✕").clicked() {
-                    state.search_query.clear();
-                }
-
-                ui.separator();
-                ui.selectable_value(&mut state.status_filter, StatusFilter::All, "Todos");
-                ui.selectable_value(
-                    &mut state.status_filter,
-                    StatusFilter::DirectPlay,
-                    RichText::new("🟢 DirectPlay").color(COLOR_OK),
-                );
-                ui.selectable_value(
-                    &mut state.status_filter,
-                    StatusFilter::DirectStream,
-                    RichText::new("🟡 Remux/Audio").color(COLOR_WARN),
-                );
-                ui.selectable_value(
-                    &mut state.status_filter,
-                    StatusFilter::Transcode,
-                    RichText::new("🔴 Transcode").color(COLOR_ERR),
-                );
-
-                ui.separator();
-
-                let sync_label = if state.show_sync_panel {
-                    "🎵 Ocultar sincronía"
-                } else {
-                    "🎵 Sincronizar subtítulo"
-                };
-                if ui
-                    .button(sync_label)
-                    .on_hover_text("Panel de forma de onda y sincronización de subtítulos (Ctrl+Shift+S)")
-                    .clicked()
-                {
-                    state.show_sync_panel = !state.show_sync_panel;
-                }
-
-                if ui
-                    .button(if state.show_preview {
-                        "▶ Cerrar preview"
-                    } else {
-                        "▶ Vista previa"
-                    })
-                    .on_hover_text("Vista previa rápida con timeline (Espacio)")
-                    .clicked()
-                {
-                    state.toggle_preview();
-                }
-
-                if state.is_scanning {
-                    ui.separator();
-                    ui.spinner();
-                    if let Some(p) = &state.scan_progress {
-                        ui.label(
-                            RichText::new(format!(
-                                "Escaneando {}/{} (caché: {}) {}",
-                                p.processed, p.discovered, p.cache_hits, p.current_file
-                            ))
-                            .color(TEXT_MUTED),
-                        );
-                    } else {
-                        ui.label(RichText::new("Descubriendo archivos…").color(TEXT_MUTED));
-                    }
-                }
-            });
-
-            // Optional startup tool detection banner (non-blocking, graceful degradation)
-            if state.show_tool_banner
-                && let Some(tools) = state.tools.clone()
-            {
-                let missing = tools.missing_tools();
-                ui.add_space(4.0);
-                egui::Frame::new()
-                    .fill(BG_CARD)
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(10, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            tool_chip(ui, "ffmpeg", tools.ffmpeg.available, "remux general / stream-copy");
-                            tool_chip(ui, "mkvmerge", tools.mkvmerge.available, "remux nativo MKV");
-                            tool_chip(ui, "alass", tools.alass.available, "auto-alineación subtítulos");
-
-                            if !missing.is_empty() {
-                                ui.separator();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Faltan: {} — inspección DirectPlay y dry-run siguen al 100%",
-                                        missing.join(", ")
-                                    ))
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                                );
-                            }
-
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Ocultar").clicked() {
-                                    state.show_tool_banner = false;
-                                }
-                            });
-                        });
-                    });
-            }
-
-            if let Some((msg, is_err)) = state.toast_message.clone() {
-                ui.add_space(3.0);
-                ui.horizontal(|ui| {
-                    let color = if is_err { COLOR_ERR } else { COLOR_OK };
-                    ui.label(RichText::new(msg).color(color).size(12.0));
-                    if ui.small_button("✕").clicked() {
-                        state.toast_message = None;
-                    }
-                });
-            }
-        });
+#[derive(Clone, Copy)]
+enum MenuAction {
+    Refresh,
+    AddProfile,
+    LoadRule,
+    SaveRule,
+    Jellyfin,
+    Language(Lang),
 }
 
-fn tool_chip(ui: &mut egui::Ui, name: &str, available: bool, purpose: &str) {
-    let (icon, color) = if available {
-        ("✓", COLOR_OK)
-    } else {
-        ("○", COLOR_WARN)
-    };
-    ui.label(
-        RichText::new(format!("{icon} {name}"))
-            .size(12.0)
-            .color(color),
-    )
-    .on_hover_text(if available {
-        format!("{name} detectado ({purpose})")
-    } else {
-        format!("{name} no instalado — opcional para: {purpose}")
-    });
+pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
+    let t = tokito_ui::theme::tokens(ui.ctx());
+    egui::Panel::top("muxdesk_topbar")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(crate::ui::ROOM)
+                .inner_margin(egui::Margin::symmetric(12, 10)),
+        )
+        .show(ui, |ui| {
+            let search_w = (ui.available_width() * 0.28).clamp(200.0, 340.0);
+            let path_w = (ui.available_width() - search_w - 260.0).max(120.0);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                // The empty state has its own button for this.
+                if state.current_folder.is_some() || !state.entries.is_empty() {
+                    let open = Button::new(ts!("Abrir carpeta", "Open folder"))
+                        .leading_icon(ph::FOLDER_OPEN)
+                        .variant(ActionVariant::Secondary)
+                        .show(ui, &t)
+                        .tooltip(
+                            &t,
+                            ts!(
+                                "Abrir una carpeta de vídeos (Ctrl+O)",
+                                "Open a folder of videos (Ctrl+O)"
+                            ),
+                        );
+                    if open.clicked() {
+                        state.start_folder_picker();
+                    }
+                }
+
+                // Current folder, shortened in the middle, full path in a tooltip.
+                let (full_path, elided) = match &state.current_folder {
+                    Some(path) => (
+                        path.display().to_string(),
+                        elide_middle(ui, &path.display().to_string(), path_w, t.typography.small),
+                    ),
+                    None => (String::new(), String::new()),
+                };
+                let path_color = if state.current_folder.is_some() {
+                    t.colors.subtle_foreground
+                } else {
+                    t.colors.muted_foreground
+                };
+                let path_resp = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2(path_w, t.sizes.control_md),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(elided)
+                                        .size(t.typography.small)
+                                        .color(path_color),
+                                )
+                                .extend(),
+                            )
+                        },
+                    )
+                    .response;
+                if !full_path.is_empty() {
+                    path_resp.tooltip(&t, full_path);
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let trigger = Button::icon(ph::DOTS_THREE)
+                        .variant(ActionVariant::Ghost)
+                        .size(ActionSize::Icon)
+                        .name(ts!("Más opciones", "More options"))
+                        .show(ui, &t)
+                        .tooltip(&t, ts!("Más opciones", "More options"));
+                    let out = DropdownMenu::new("topbar_overflow")
+                        .label(ts!("Más opciones", "More options"))
+                        .show(&trigger, &t, |m| {
+                            let mut action = None;
+                            if m.item(
+                                MenuItem::new(ts!("Refrescar", "Refresh"))
+                                    .icon(ph::ARROWS_CLOCKWISE)
+                                    .shortcut("F5"),
+                            )
+                            .clicked()
+                            {
+                                action = Some(MenuAction::Refresh);
+                            }
+                            if m.item(
+                                MenuItem::new(ts!("Añadir perfil", "Add profile"))
+                                    .icon(ph::FILE_PLUS),
+                            )
+                            .clicked()
+                            {
+                                action = Some(MenuAction::AddProfile);
+                            }
+                            m.separator();
+                            if m.item(
+                                MenuItem::new(ts!("Cargar regla", "Load rule"))
+                                    .icon(ph::FOLDER_OPEN),
+                            )
+                            .clicked()
+                            {
+                                action = Some(MenuAction::LoadRule);
+                            }
+                            if m.item(
+                                MenuItem::new(ts!("Guardar regla", "Save rule"))
+                                    .icon(ph::FLOPPY_DISK),
+                            )
+                            .clicked()
+                            {
+                                action = Some(MenuAction::SaveRule);
+                            }
+                            m.separator();
+                            if m.item(
+                                MenuItem::new(ts!("Ajustes de Jellyfin", "Jellyfin settings"))
+                                    .icon(ph::GEAR_SIX),
+                            )
+                            .clicked()
+                            {
+                                action = Some(MenuAction::Jellyfin);
+                            }
+                            m.separator();
+                            for lang in Lang::ALL {
+                                let mut item = MenuItem::new(lang.native_name());
+                                if lang == muxdesk_core::i18n::lang() {
+                                    item = item.icon(ph::CHECK);
+                                }
+                                if m.item(item).clicked() {
+                                    action = Some(MenuAction::Language(lang));
+                                }
+                            }
+                            action
+                        });
+                    if let Some(Some(action)) = out.inner {
+                        match action {
+                            MenuAction::Refresh => {
+                                if let Some(dir) = state.current_folder.clone() {
+                                    state.start_scan(dir);
+                                }
+                            }
+                            MenuAction::AddProfile => state.start_load_profile_dialog(),
+                            MenuAction::LoadRule => state.start_load_rule_dialog(),
+                            MenuAction::SaveRule => state.save_rule_dialog(),
+                            MenuAction::Jellyfin => state.show_jellyfin_dialog = true,
+                            MenuAction::Language(lang) => state.set_language(lang),
+                        }
+                    }
+                    if state.current_folder.is_some() {
+                        if !state.search_query.is_empty() {
+                            let clear = Button::icon(ph::X)
+                                .size(ActionSize::IconSm)
+                                .variant(ActionVariant::Ghost)
+                                .name(ts!("Limpiar búsqueda", "Clear search"))
+                                .show(ui, &t)
+                                .tooltip(&t, ts!("Limpiar búsqueda", "Clear search"));
+                            if clear.clicked() {
+                                state.search_query.clear();
+                            }
+                        }
+
+                        // Instant search
+                        let search = tokito_ui::components::search_field(
+                            ui,
+                            &t,
+                            "topbar_search",
+                            &mut state.search_query,
+                            ts!(
+                                "Buscar por nombre, códec o idioma",
+                                "Search by name, codec or language"
+                            ),
+                            search_w,
+                        )
+                        .tooltip(
+                            &t,
+                            ts!(
+                                "Filtrar por nombre, códec o idioma (Ctrl+F)",
+                                "Filter by name, codec or language (Ctrl+F)"
+                            ),
+                        );
+                        if state.focus_search {
+                            search.request_focus();
+                            state.focus_search = false;
+                        }
+                    }
+                });
+            });
+        });
 }

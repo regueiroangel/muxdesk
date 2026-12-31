@@ -1,4 +1,5 @@
-use crate::model::{ContainerKind, MediaFile, normalize_language};
+use crate::model::{ContainerKind, MediaFile, language_name, normalize_language};
+use crate::{tr, ts};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,6 +18,12 @@ pub struct BatchRule {
     /// Subtitle languages (ISO 639-2) to keep when `drop_unmatched_subtitles` is true.
     #[serde(default)]
     pub keep_subtitle_languages: Vec<String>,
+    /// Audio languages (ISO 639-2) to remove, whatever the keep list says.
+    #[serde(default)]
+    pub remove_audio_languages: Vec<String>,
+    /// Subtitle languages (ISO 639-2) to remove, whatever the keep list says.
+    #[serde(default)]
+    pub remove_subtitle_languages: Vec<String>,
 
     #[serde(default)]
     pub drop_unmatched_audio: bool,
@@ -67,7 +74,7 @@ pub struct BatchRule {
 }
 
 fn default_rule_name() -> String {
-    "Regla personalizada".to_string()
+    ts!("Regla personalizada", "Custom rule").to_string()
 }
 
 fn default_true() -> bool {
@@ -78,28 +85,31 @@ fn default_und() -> String {
     "und".to_string()
 }
 
+/// The default rule changes nothing: every edit is an explicit choice.
 impl Default for BatchRule {
     fn default() -> Self {
         Self {
-            name: "Limpieza estándar (jpn / spa / glg)".to_string(),
-            description: "Mantiene jpn, spa y glg; corrige und→glg; marca spa como subtítulo default y empareja subtítulos externos.".to_string(),
-            keep_audio_languages: vec!["jpn".into(), "spa".into(), "glg".into()],
-            keep_subtitle_languages: vec!["spa".into(), "glg".into(), "jpn".into(), "eng".into()],
-            drop_unmatched_audio: true,
-            drop_unmatched_subtitles: true,
+            name: default_rule_name(),
+            description: String::new(),
+            keep_audio_languages: Vec::new(),
+            keep_subtitle_languages: Vec::new(),
+            remove_audio_languages: Vec::new(),
+            remove_subtitle_languages: Vec::new(),
+            drop_unmatched_audio: false,
+            drop_unmatched_subtitles: false,
             drop_bitmap_subtitles: false,
             allow_drop_all_audio: false,
-            remap_languages: BTreeMap::from([("und".into(), "glg".into())]),
-            preferred_audio_order: vec!["jpn".into(), "spa".into(), "glg".into()],
-            preferred_subtitle_order: vec!["spa".into(), "glg".into(), "eng".into()],
-            default_audio_language: Some("jpn".into()),
-            default_subtitle_language: Some("spa".into()),
+            remap_languages: BTreeMap::new(),
+            preferred_audio_order: Vec::new(),
+            preferred_subtitle_order: Vec::new(),
+            default_audio_language: None,
+            default_subtitle_language: None,
             forced_subtitle_language: None,
             clear_other_defaults: true,
             audio_titles: BTreeMap::new(),
             subtitle_titles: BTreeMap::new(),
-            attach_external_subtitles: true,
-            external_subtitle_default_language: "spa".into(),
+            attach_external_subtitles: false,
+            external_subtitle_default_language: default_und(),
             keep_backup: true,
         }
     }
@@ -157,6 +167,16 @@ pub struct PlannedTrack {
     pub new_default: bool,
     pub orig_forced: bool,
     pub new_forced: bool,
+    #[serde(default)]
+    pub commentary: bool,
+    #[serde(default)]
+    pub hearing_impaired: bool,
+    #[serde(default)]
+    pub visual_impaired: bool,
+    #[serde(default)]
+    pub original: bool,
+    #[serde(default)]
+    pub dub: bool,
     pub output_order: Option<usize>,
     pub reason: Option<String>,
 }
@@ -195,6 +215,16 @@ pub struct FilePlan {
     pub file_name: String,
     pub container: ContainerKind,
     pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub source_size_bytes: u64,
+    #[serde(default)]
+    pub source_mtime_secs: i64,
+    #[serde(default)]
+    pub source_mtime_nanos: u64,
+    #[serde(default)]
+    pub chapter_count: Option<u32>,
+    #[serde(default)]
+    pub attachment_count: Option<u32>,
     pub has_changes: bool,
     pub video_ops: Vec<PlannedTrack>,
     pub audio_ops: Vec<PlannedTrack>,
@@ -226,6 +256,35 @@ impl FilePlan {
     }
 }
 
+/// "audio 2 (Inglés, AAC)", numbered from 1 the way players show tracks. A
+/// language change is spelled out next to it, so the old one is not repeated.
+fn track_text(kind: &str, t: &PlannedTrack) -> String {
+    let number = t.orig_stream_index + 1;
+    let codec = t.codec.to_ascii_uppercase();
+    if t.action != TrackAction::Drop && t.orig_language != t.new_language {
+        format!("{kind} {number} ({codec})")
+    } else {
+        format!(
+            "{kind} {number} ({}, {codec})",
+            language_name(&t.orig_language)
+        )
+    }
+}
+
+fn default_text(is_default: bool) -> &'static str {
+    if is_default {
+        ts!(
+            "pasa a ser la pista por defecto",
+            "becomes the default track"
+        )
+    } else {
+        ts!(
+            "deja de ser la pista por defecto",
+            "is no longer the default track"
+        )
+    }
+}
+
 /// Generate a deterministic DRY-RUN plan for a single media file.
 pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
     let keep_audio: Vec<String> = rule
@@ -235,6 +294,16 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
         .collect();
     let keep_subs: Vec<String> = rule
         .keep_subtitle_languages
+        .iter()
+        .map(|l| normalize_language(l))
+        .collect();
+    let remove_audio: Vec<String> = rule
+        .remove_audio_languages
+        .iter()
+        .map(|l| normalize_language(l))
+        .collect();
+    let remove_subs: Vec<String> = rule
+        .remove_subtitle_languages
         .iter()
         .map(|l| normalize_language(l))
         .collect();
@@ -303,6 +372,11 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
             new_default: v.flags.default,
             orig_forced: v.flags.forced,
             new_forced: v.flags.forced,
+            commentary: v.flags.commentary,
+            hearing_impaired: v.flags.hearing_impaired,
+            visual_impaired: v.flags.visual_impaired,
+            original: v.flags.original,
+            dub: v.flags.dub,
             output_order: Some(idx),
             reason: None,
         })
@@ -317,9 +391,10 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
                 .get(&a.language)
                 .cloned()
                 .unwrap_or_else(|| a.language.clone());
-            let should_drop = rule.drop_unmatched_audio
-                && !keep_audio.is_empty()
-                && !keep_audio.contains(&remapped);
+            let should_drop = remove_audio.contains(&remapped)
+                || (rule.drop_unmatched_audio
+                    && !keep_audio.is_empty()
+                    && !keep_audio.contains(&remapped));
             let new_title = audio_titles
                 .get(&remapped)
                 .cloned()
@@ -342,9 +417,14 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
                 new_default: a.flags.default,
                 orig_forced: a.flags.forced,
                 new_forced: a.flags.forced,
+                commentary: a.flags.commentary,
+                hearing_impaired: a.flags.hearing_impaired,
+                visual_impaired: a.flags.visual_impaired,
+                original: a.flags.original,
+                dub: a.flags.dub,
                 output_order: None,
                 reason: if should_drop {
-                    Some("idioma fuera de keep_audio_languages".to_string())
+                    Some(ts!("idioma no marcado", "language not selected").to_string())
                 } else {
                     None
                 },
@@ -359,10 +439,19 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
     {
         for t in &mut audio_ops {
             t.action = TrackAction::Keep;
-            t.reason =
-                Some("protegido: se conservan pistas para no dejar el vídeo sin audio".to_string());
+            t.reason = Some(
+                ts!(
+                    "protegido: se conservan pistas para no dejar el vídeo sin audio",
+                    "protected: tracks kept so the video is not left without audio"
+                )
+                .to_string(),
+            );
         }
-        let msg = "Protección activa: ninguna pista de audio coincidió con el filtro; se conservan todas.".to_string();
+        let msg = ts!(
+            "Se conservan todos los audios: esta regla dejaría el vídeo sin sonido.",
+            "All audio tracks are kept: this rule would leave the video without sound."
+        )
+        .to_string();
         warnings.push(msg.clone());
         diff_lines.push(DiffLine {
             kind: DiffKind::Warning,
@@ -417,40 +506,33 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
             has_changes = true;
             diff_lines.push(DiffLine {
                 kind: DiffKind::Remove,
-                text: format!(
-                    "Audio #{} [{} {}] → ELIMINAR ({})",
-                    t.orig_stream_index,
-                    t.orig_language,
-                    t.codec,
-                    t.reason.as_deref().unwrap_or("regla")
-                ),
+                text: tr!("Quitar {}", "Remove {}", track_text("audio", t)),
             });
         } else {
             let mut changes = Vec::new();
             if t.orig_language != t.new_language {
-                changes.push(format!("idioma {} → {}", t.orig_language, t.new_language));
+                changes.push(format!(
+                    "{} → {}",
+                    language_name(&t.orig_language),
+                    language_name(&t.new_language)
+                ));
             }
             if t.orig_title != t.new_title {
-                changes.push(format!(
-                    "título {:?} → {:?}",
-                    t.orig_title.as_deref().unwrap_or(""),
+                changes.push(tr!(
+                    "título «{}»",
+                    "title “{}”",
                     t.new_title.as_deref().unwrap_or("")
                 ));
             }
             if t.orig_default != t.new_default {
-                changes.push(format!("default {} → {}", t.orig_default, t.new_default));
+                changes.push(default_text(t.new_default).to_string());
             }
             if !changes.is_empty() {
                 t.action = TrackAction::Modify;
                 has_changes = true;
                 diff_lines.push(DiffLine {
                     kind: DiffKind::Modify,
-                    text: format!(
-                        "Audio #{} [{}]: {}",
-                        t.orig_stream_index,
-                        t.codec,
-                        changes.join(", ")
-                    ),
+                    text: format!("{}: {}", track_text("Audio", t), changes.join(", ")),
                 });
             }
         }
@@ -459,16 +541,15 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
         has_changes = true;
         let order_desc: Vec<String> = kept_audio_indices
             .iter()
-            .map(|&i| {
-                format!(
-                    "#{}({})",
-                    audio_ops[i].orig_stream_index, audio_ops[i].new_language
-                )
-            })
+            .map(|&i| language_name(&audio_ops[i].new_language))
             .collect();
         diff_lines.push(DiffLine {
             kind: DiffKind::Reorder,
-            text: format!("Reordenar audios → {}", order_desc.join(" , ")),
+            text: tr!(
+                "Orden de audio: {}",
+                "Audio order: {}",
+                order_desc.join(", ")
+            ),
         });
     }
 
@@ -483,12 +564,13 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
                 .unwrap_or_else(|| s.language.clone());
             let mut drop_reason = None;
             if rule.drop_bitmap_subtitles && s.is_bitmap {
-                drop_reason = Some("subtítulo bitmap (burn-in)".to_string());
-            } else if rule.drop_unmatched_subtitles
-                && !keep_subs.is_empty()
-                && !keep_subs.contains(&remapped)
+                drop_reason = Some(ts!("subtítulo de imagen", "image subtitle").to_string());
+            } else if remove_subs.contains(&remapped)
+                || (rule.drop_unmatched_subtitles
+                    && !keep_subs.is_empty()
+                    && !keep_subs.contains(&remapped))
             {
-                drop_reason = Some("idioma fuera de keep_subtitle_languages".to_string());
+                drop_reason = Some(ts!("idioma no marcado", "language not selected").to_string());
             }
             let new_title = subtitle_titles
                 .get(&remapped)
@@ -512,6 +594,11 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
                 new_default: s.flags.default,
                 orig_forced: s.flags.forced,
                 new_forced: s.flags.forced,
+                commentary: s.flags.commentary,
+                hearing_impaired: s.flags.hearing_impaired,
+                visual_impaired: s.flags.visual_impaired,
+                original: s.flags.original,
+                dub: s.flags.dub,
                 output_order: None,
                 reason: drop_reason,
             }
@@ -545,6 +632,7 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
 
     // 4. Plan External Subtitles to attach
     let mut external_subs_to_add = Vec::new();
+    let mut skipped_subs: Vec<String> = Vec::new();
     if rule.attach_external_subtitles {
         let fallback_lang = normalize_language(&rule.external_subtitle_default_language);
         for ext in &media.external_subtitles {
@@ -556,8 +644,23 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
             if let Some(mapped) = remap.get(&lang) {
                 lang = mapped.clone();
             }
-            if rule.drop_unmatched_subtitles && !keep_subs.is_empty() && !keep_subs.contains(&lang)
+            if remove_subs.contains(&lang)
+                || (rule.drop_unmatched_subtitles
+                    && !keep_subs.is_empty()
+                    && !keep_subs.contains(&lang))
             {
+                continue;
+            }
+            // Already inside, most likely from an earlier run over the same folder.
+            // Adding it again would grow the file and leave one more backup each time.
+            let already_inside = kept_sub_indices.iter().any(|&i| {
+                let track = &subtitle_ops[i];
+                !media.subtitle_tracks[i].is_bitmap
+                    && track.new_language == lang
+                    && track.new_forced == ext.forced
+            });
+            if already_inside {
+                skipped_subs.push(ext.file_name.clone());
                 continue;
             }
             let title = subtitle_titles.get(&lang).cloned();
@@ -625,31 +728,40 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
             has_changes = true;
             diff_lines.push(DiffLine {
                 kind: DiffKind::Remove,
-                text: format!(
-                    "Sub #{} [{} {}] → ELIMINAR ({})",
-                    t.orig_stream_index,
-                    t.orig_language,
-                    t.codec,
-                    t.reason.as_deref().unwrap_or("regla")
+                text: tr!(
+                    "Quitar {}",
+                    "Remove {}",
+                    track_text(ts!("subtítulo", "subtitle"), t)
                 ),
             });
         } else {
             let mut changes = Vec::new();
             if t.orig_language != t.new_language {
-                changes.push(format!("idioma {} → {}", t.orig_language, t.new_language));
+                changes.push(format!(
+                    "{} → {}",
+                    language_name(&t.orig_language),
+                    language_name(&t.new_language)
+                ));
             }
             if t.orig_title != t.new_title {
-                changes.push(format!(
-                    "título {:?} → {:?}",
-                    t.orig_title.as_deref().unwrap_or(""),
+                changes.push(tr!(
+                    "título «{}»",
+                    "title “{}”",
                     t.new_title.as_deref().unwrap_or("")
                 ));
             }
             if t.orig_default != t.new_default {
-                changes.push(format!("default {} → {}", t.orig_default, t.new_default));
+                changes.push(default_text(t.new_default).to_string());
             }
             if t.orig_forced != t.new_forced {
-                changes.push(format!("forced {} → {}", t.orig_forced, t.new_forced));
+                changes.push(
+                    if t.new_forced {
+                        ts!("pasa a forzado", "becomes forced")
+                    } else {
+                        ts!("deja de ser forzado", "is no longer forced")
+                    }
+                    .to_string(),
+                );
             }
             if !changes.is_empty() {
                 t.action = TrackAction::Modify;
@@ -657,9 +769,8 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
                 diff_lines.push(DiffLine {
                     kind: DiffKind::Modify,
                     text: format!(
-                        "Sub #{} [{}]: {}",
-                        t.orig_stream_index,
-                        t.codec,
+                        "{}: {}",
+                        track_text(ts!("Subtítulo", "Subtitle"), t),
                         changes.join(", ")
                     ),
                 });
@@ -671,16 +782,25 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
         has_changes = true;
         let order_desc: Vec<String> = kept_sub_indices
             .iter()
-            .map(|&i| {
-                format!(
-                    "#{}({})",
-                    subtitle_ops[i].orig_stream_index, subtitle_ops[i].new_language
-                )
-            })
+            .map(|&i| language_name(&subtitle_ops[i].new_language))
             .collect();
         diff_lines.push(DiffLine {
             kind: DiffKind::Reorder,
-            text: format!("Reordenar subtítulos → {}", order_desc.join(" , ")),
+            text: tr!(
+                "Orden de subtítulos: {}",
+                "Subtitle order: {}",
+                order_desc.join(", ")
+            ),
+        });
+    }
+
+    for name in &skipped_subs {
+        diff_lines.push(DiffLine {
+            kind: DiffKind::Keep,
+            text: tr!(
+                "«{name}» no se añade: el vídeo ya tiene un subtítulo de texto en ese idioma.",
+                "“{name}” is not added: the video already has a text subtitle in that language."
+            ),
         });
     }
 
@@ -688,21 +808,24 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
         has_changes = true;
         let mut flags = Vec::new();
         if ext.default {
-            flags.push("default");
+            flags.push(ts!("por defecto", "default"));
         }
         if ext.forced {
-            flags.push("forced");
+            flags.push(ts!("forzado", "forced"));
         }
         let flag_str = if flags.is_empty() {
             String::new()
         } else {
-            format!(" [{}]", flags.join(","))
+            format!(" ({})", flags.join(", "))
         };
         diff_lines.push(DiffLine {
             kind: DiffKind::Add,
-            text: format!(
-                "Añadir sub externo '{}' → lang={}{} (match: {})",
-                ext.file_name, ext.language, flag_str, ext.match_reason
+            text: tr!(
+                "Añadir subtítulo {}{} desde «{}»",
+                "Add {}{} subtitle from “{}”",
+                language_name(&ext.language),
+                flag_str,
+                ext.file_name
             ),
         });
     }
@@ -710,15 +833,31 @@ pub fn plan_file(media: &MediaFile, rule: &BatchRule) -> FilePlan {
     if !has_changes && diff_lines.is_empty() {
         diff_lines.push(DiffLine {
             kind: DiffKind::Keep,
-            text: "Sin cambios necesarios (cumple la regla).".to_string(),
+            text: ts!("Sin cambios.", "No changes.").to_string(),
         });
     }
+
+    let source_mtime_nanos = fs::metadata(&media.path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or_else(|| {
+            u64::try_from(media.mtime_secs)
+                .unwrap_or(0)
+                .saturating_mul(1_000_000_000)
+        });
 
     FilePlan {
         source_path: media.path.clone(),
         file_name: media.file_name.clone(),
         container: media.container.clone(),
         duration_ms: media.duration_ms,
+        source_size_bytes: media.size_bytes,
+        source_mtime_secs: media.mtime_secs,
+        source_mtime_nanos,
+        chapter_count: media.chapter_count,
+        attachment_count: media.attachment_count,
         has_changes,
         video_ops,
         audio_ops,

@@ -1,6 +1,6 @@
 use muxdesk_core::{
-    AudioTrack, BatchRule, ClipPreset, ClipRequest, CompatStatus, ContainerKind, DiffKind,
-    JellyfinConfig, MediaFile, MetadataCache, ParserSource, RemuxOptions, ScanOptions,
+    AudioTrack, BatchRule, ChromaFormat, ClipPreset, ClipRequest, CompatStatus, ContainerKind,
+    DiffKind, JellyfinConfig, MediaFile, MetadataCache, ParserSource, RemuxOptions, ScanOptions,
     SubtitleFormat, SubtitleTrack, ToolAvailability, TrackFlags, VideoTrack, builtin_profiles,
     evaluate_directplay, execute_batch_plans, execute_plan, export_clip, extract_internal_subtitle,
     extract_preview_frame, extract_waveform, find_profile, inspect_media_file,
@@ -206,7 +206,7 @@ fn generate_synthetic_mp4(dir: &Path, file_name: &str) -> PathBuf {
 }
 
 #[test]
-fn test_native_header_scanning_and_sqlite_cache() {
+fn test_native_header_scanning_and_cache() {
     require_ffmpeg();
     let tmp = TempDir::new("scan_cache");
     let mkv_path = generate_synthetic_multi_track_mkv(tmp.path(), "Anime.S01E01.mkv");
@@ -242,7 +242,7 @@ fn test_native_header_scanning_and_sqlite_cache() {
     assert_eq!(mp4.audio_tracks[0].codec, "aac");
     assert_eq!(mp4.audio_tracks[0].language, "spa");
 
-    // Scan directory twice with SQLite cache
+    // Scan directory twice with the metadata cache
     let cache = MetadataCache::open_in_memory().expect("in-memory cache");
     let opts = ScanOptions {
         recursive: true,
@@ -268,6 +268,7 @@ fn test_native_header_scanning_and_sqlite_cache() {
 
 #[test]
 fn test_directplay_xray_profiles() {
+    muxdesk_core::i18n::set_lang(muxdesk_core::i18n::Lang::Es);
     let profiles = builtin_profiles();
     let chrome = find_profile(&profiles, "chrome_web").expect("chrome profile");
     let tv = find_profile(&profiles, "generic_tv").expect("tv profile");
@@ -291,6 +292,7 @@ fn test_directplay_xray_profiles() {
             width: Some(1920),
             height: Some(1080),
             bit_depth: Some(8),
+            chroma: Some(ChromaFormat::Yuv420),
             hdr: false,
             fps: Some(24.0),
             language: "und".into(),
@@ -316,6 +318,8 @@ fn test_directplay_xray_profiles() {
         subtitle_tracks: vec![],
         attachments: vec![],
         external_subtitles: vec![],
+        chapter_count: None,
+        attachment_count: None,
         parser_source: ParserSource::NativeMp4,
         parse_warning: None,
     };
@@ -341,6 +345,7 @@ fn test_directplay_xray_profiles() {
             width: Some(3840),
             height: Some(2160),
             bit_depth: Some(10),
+            chroma: Some(ChromaFormat::Yuv420),
             hdr: true,
             fps: Some(23.976),
             language: "eng".into(),
@@ -379,6 +384,8 @@ fn test_directplay_xray_profiles() {
         }],
         attachments: vec![],
         external_subtitles: vec![],
+        chapter_count: None,
+        attachment_count: None,
         parser_source: ParserSource::NativeEbml,
         parse_warning: None,
     };
@@ -389,7 +396,7 @@ fn test_directplay_xray_profiles() {
         rep_vaapi
             .reasons
             .iter()
-            .any(|r| r.message.contains("HEVC") && r.message.contains("10-bit"))
+            .any(|r| r.message.contains("HEVC") && r.message.contains("10 bits"))
     );
     assert!(
         rep_vaapi
@@ -401,7 +408,7 @@ fn test_directplay_xray_profiles() {
         rep_vaapi
             .reasons
             .iter()
-            .any(|r| r.message.contains("PGS") && r.message.contains("burn-in"))
+            .any(|r| r.message.contains("PGS") && r.message.contains("de imagen"))
     );
 
     // On Generic TV, HEVC 10-bit is OK, TrueHD 7.1 triggers downmix, and PGS still triggers burn-in Transcode
@@ -462,6 +469,7 @@ fn test_episode_and_external_subtitle_matching() {
 
 #[test]
 fn test_dry_run_real_lossless_remux_and_rollback() {
+    muxdesk_core::i18n::set_lang(muxdesk_core::i18n::Lang::Es);
     require_ffmpeg();
     let tmp = TempDir::new("remux");
     let mkv_path = generate_synthetic_multi_track_mkv(tmp.path(), "Series.S01E01.mkv");
@@ -491,6 +499,8 @@ fn test_dry_run_real_lossless_remux_and_rollback() {
         description: String::new(),
         keep_audio_languages: vec!["jpn".into(), "spa".into(), "glg".into()],
         keep_subtitle_languages: vec!["spa".into(), "glg".into()],
+        remove_audio_languages: vec![],
+        remove_subtitle_languages: vec![],
         drop_unmatched_audio: true,
         drop_unmatched_subtitles: true,
         drop_bitmap_subtitles: false,
@@ -515,17 +525,17 @@ fn test_dry_run_real_lossless_remux_and_rollback() {
     assert!(
         plan.diff_lines
             .iter()
-            .any(|d| d.kind == DiffKind::Remove && d.text.contains("eng"))
+            .any(|d| d.kind == DiffKind::Remove && d.text.contains("Inglés"))
     );
     assert!(
         plan.diff_lines
             .iter()
-            .any(|d| d.kind == DiffKind::Remove && d.text.contains("fra"))
+            .any(|d| d.kind == DiffKind::Remove && d.text.contains("Francés"))
     );
     assert!(
         plan.diff_lines
             .iter()
-            .any(|d| d.kind == DiffKind::Modify && d.text.contains("und → glg"))
+            .any(|d| d.kind == DiffKind::Modify && d.text.contains("Sin idioma → Gallego"))
     );
     assert!(
         plan.diff_lines
@@ -1197,7 +1207,7 @@ fn test_preview_frame_and_clip_presets() {
 }
 
 #[test]
-fn test_parallel_batch_remux_and_sqlite_batch_perf() {
+fn test_parallel_batch_remux_and_cache_batch_perf() {
     require_ffmpeg();
     let tmp = TempDir::new("batch_perf");
     let media_dir = tmp.path().join("library");
@@ -1207,7 +1217,7 @@ fn test_parallel_batch_remux_and_sqlite_batch_perf() {
         generate_small_batch_mkv(&media_dir, &format!("Batch_{i:02}.mkv"));
     }
 
-    let cache = MetadataCache::open_in_memory().expect("in-memory sqlite cache");
+    let cache = MetadataCache::open_in_memory().expect("in-memory cache");
     let cold = scan_directory(
         &media_dir,
         &ScanOptions {
@@ -1316,6 +1326,7 @@ fn test_parallel_batch_remux_and_sqlite_batch_perf() {
 
 #[test]
 fn test_jellyfin_refresh_http_mock() {
+    muxdesk_core::i18n::set_lang(muxdesk_core::i18n::Lang::Es);
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock jellyfin listener");
     let addr = listener.local_addr().expect("listener addr");
     let handle = thread::spawn(move || {
@@ -1347,8 +1358,8 @@ fn test_jellyfin_refresh_http_mock() {
         "unexpected request line: {request}"
     );
     assert!(
-        request.contains("X-Emby-Token: mock-jellyfin-token\r\n"),
-        "missing X-Emby-Token header: {request}"
+        request.contains("Authorization: MediaBrowser Token=\"mock-jellyfin-token\"\r\n"),
+        "missing Authorization header: {request}"
     );
 }
 

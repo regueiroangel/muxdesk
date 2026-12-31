@@ -1,14 +1,14 @@
 pub mod ebml;
 pub mod mp4;
+mod reader;
 
 use crate::model::{
-    AudioTrack, ContainerKind, MediaFile, ParserSource, SubtitleTrack, TrackFlags, VideoTrack,
-    is_bitmap_subtitle_codec, normalize_language,
+    AudioTrack, ChromaFormat, ContainerKind, MediaFile, ParserSource, SubtitleTrack, TrackFlags,
+    VideoTrack, is_bitmap_subtitle_codec, normalize_language,
 };
 use serde::Deserialize;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::time::UNIX_EPOCH;
 
 /// Inspect a single media file using native pure-Rust container parsers (MKV/WebM/MP4/MOV),
@@ -23,6 +23,15 @@ pub fn inspect_media_file(path: &Path, allow_ffprobe_fallback: bool) -> Result<M
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
+    inspect_media_file_with_meta(path, size_bytes, mtime_secs, allow_ffprobe_fallback)
+}
+
+pub(crate) fn inspect_media_file_with_meta(
+    path: &Path,
+    size_bytes: u64,
+    mtime_secs: i64,
+    allow_ffprobe_fallback: bool,
+) -> Result<MediaFile, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -83,6 +92,7 @@ struct FfprobeStream {
     sample_rate: Option<String>,
     bits_per_raw_sample: Option<String>,
     pix_fmt: Option<String>,
+    profile: Option<String>,
     color_transfer: Option<String>,
     #[serde(default)]
     disposition: FfprobeDisposition,
@@ -100,6 +110,12 @@ struct FfprobeDisposition {
     comment: i32,
     #[serde(default)]
     hearing_impaired: i32,
+    #[serde(default)]
+    visual_impaired: i32,
+    #[serde(default)]
+    original: i32,
+    #[serde(default)]
+    dub: i32,
 }
 
 pub fn probe_with_ffprobe(
@@ -107,18 +123,20 @@ pub fn probe_with_ffprobe(
     size_bytes: u64,
     mtime_secs: i64,
 ) -> Result<MediaFile, String> {
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("failed to run ffprobe: {e}"))?;
+    let output = crate::tools::command(
+        crate::tools::find_in_path("ffprobe").unwrap_or_else(|| "ffprobe".into()),
+    )
+    .args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ])
+    .arg(path)
+    .output()
+    .map_err(|e| format!("failed to run ffprobe: {e}"))?;
 
     if !output.status.success() {
         return Err(format!("ffprobe exited with status {}", output.status));
@@ -169,15 +187,27 @@ pub fn probe_with_ffprobe(
             enabled: true,
             commentary: st.disposition.comment != 0,
             hearing_impaired: st.disposition.hearing_impaired != 0,
+            visual_impaired: st.disposition.visual_impaired != 0,
+            original: st.disposition.original != 0,
+            dub: st.disposition.dub != 0,
         };
 
         match st.codec_type.as_deref() {
             Some("video") => {
-                let bit_depth = st
+                let mut bit_depth = st
                     .bits_per_raw_sample
                     .as_deref()
                     .and_then(|s| s.parse::<u8>().ok())
                     .or_else(|| infer_bit_depth_from_pix_fmt(st.pix_fmt.as_deref()));
+                let mut chroma = infer_chroma_from_pix_fmt(st.pix_fmt.as_deref());
+                if bit_depth.is_none() || chroma.is_none() {
+                    let fixed_420 = matches!(codec.as_str(), "vp8" | "mpeg4")
+                        || (codec == "mpeg2" && mpeg2_profile_allows_420(st.profile.as_deref()));
+                    if fixed_420 {
+                        bit_depth = Some(8);
+                        chroma = Some(ChromaFormat::Yuv420);
+                    }
+                }
                 let hdr = matches!(
                     st.color_transfer.as_deref(),
                     Some("smpte2084" | "arib-std-b67")
@@ -192,6 +222,7 @@ pub fn probe_with_ffprobe(
                     width: st.width,
                     height: st.height,
                     bit_depth,
+                    chroma,
                     hdr,
                     fps: None,
                     language,
@@ -252,6 +283,8 @@ pub fn probe_with_ffprobe(
         subtitle_tracks,
         attachments: Vec::new(),
         external_subtitles: Vec::new(),
+        chapter_count: None,
+        attachment_count: None,
         parser_source: ParserSource::FfprobeFallback,
         parse_warning: None,
     })
@@ -269,11 +302,45 @@ fn normalize_ffprobe_codec(raw: &str) -> String {
 
 fn infer_bit_depth_from_pix_fmt(pix_fmt: Option<&str>) -> Option<u8> {
     let pf = pix_fmt?;
-    if pf.contains("12le") || pf.contains("12be") || pf.contains("p12") {
+    if pf.contains("16le") || pf.contains("16be") || pf.contains("p016") {
+        Some(16)
+    } else if pf.contains("12le") || pf.contains("12be") || pf.contains("p012") {
         Some(12)
-    } else if pf.contains("10le") || pf.contains("10be") || pf.contains("p10") {
+    } else if pf.contains("10le") || pf.contains("10be") || pf.contains("p010") {
         Some(10)
     } else {
         Some(8)
     }
+}
+
+fn mpeg2_profile_allows_420(profile: Option<&str>) -> bool {
+    let Some(profile) = profile else {
+        return false;
+    };
+    let p = profile.to_ascii_lowercase();
+    p.contains("simple") || p.contains("main")
+}
+
+fn infer_chroma_from_pix_fmt(pix_fmt: Option<&str>) -> Option<ChromaFormat> {
+    let pf = pix_fmt?.to_ascii_lowercase();
+    if pf.starts_with("gray") || pf.starts_with("mono") || pf.starts_with("y8") || pf == "y10" {
+        return Some(ChromaFormat::Monochrome);
+    }
+    if pf.contains("444") || pf.starts_with("gbr") || pf.starts_with("rgb") || pf.starts_with("bgr")
+    {
+        return Some(ChromaFormat::Yuv444);
+    }
+    if pf.contains("422") || pf.contains("nv16") || pf.contains("nv20") || pf.contains("y210") {
+        return Some(ChromaFormat::Yuv422);
+    }
+    if pf.contains("420")
+        || pf.contains("nv12")
+        || pf.contains("nv21")
+        || pf.contains("p010")
+        || pf.contains("p012")
+        || pf.contains("p016")
+    {
+        return Some(ChromaFormat::Yuv420);
+    }
+    None
 }

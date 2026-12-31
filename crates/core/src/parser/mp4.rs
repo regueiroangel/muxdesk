@@ -1,17 +1,18 @@
 use crate::model::{
-    AudioTrack, ContainerKind, MediaFile, ParserSource, SubtitleTrack, TrackFlags, VideoTrack,
-    is_bitmap_subtitle_codec, normalize_language,
+    AudioTrack, ChromaFormat, ContainerKind, MediaFile, ParserSource, SubtitleTrack, TrackFlags,
+    VideoTrack, is_bitmap_subtitle_codec, normalize_language,
 };
-use crate::parser::ebml::detect_bit_depth_from_codec_private;
+use crate::parser::ebml::detect_video_params_from_codec_private;
+use crate::parser::reader::BufferedSeekReader;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Fast pure-Rust ISO BMFF (MP4 / M4V / MOV) metadata parser.
 /// Jumps straight past `mdat` boxes and reads only `moov` -> `mvhd` & `trak` atoms.
 pub fn parse_mp4(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<MediaFile, String> {
     let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
-    let mut reader = BufReader::with_capacity(32 * 1024, file);
+    let mut reader = BufferedSeekReader::new(file);
 
     let container = path
         .extension()
@@ -62,10 +63,14 @@ pub fn parse_mp4(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<MediaF
     }
 
     // Mark first track of each type as default if none explicitly marked
-    if let Some(v) = video_tracks.first_mut() {
+    if !video_tracks.iter().any(|v| v.flags.default)
+        && let Some(v) = video_tracks.first_mut()
+    {
         v.flags.default = true;
     }
-    if let Some(a) = audio_tracks.first_mut() {
+    if !audio_tracks.iter().any(|a| a.flags.default)
+        && let Some(a) = audio_tracks.first_mut()
+    {
         a.flags.default = true;
     }
 
@@ -87,6 +92,8 @@ pub fn parse_mp4(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<MediaF
         subtitle_tracks,
         attachments: Vec::new(),
         external_subtitles: Vec::new(),
+        chapter_count: None,
+        attachment_count: None,
         parser_source: ParserSource::NativeMp4,
         parse_warning: None,
     })
@@ -325,6 +332,7 @@ fn parse_mvhd<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Result<Op
 struct TrakInfo {
     track_id: u32,
     enabled: bool,
+    forced: bool,
     handler: [u8; 4],
     handler_name: Option<String>,
     language: Option<String>,
@@ -333,6 +341,7 @@ struct TrakInfo {
     width: Option<u32>,
     height: Option<u32>,
     bit_depth: Option<u8>,
+    chroma: Option<ChromaFormat>,
     hdr: bool,
     channels: Option<u8>,
     sample_rate: Option<u32>,
@@ -368,6 +377,7 @@ fn parse_trak<R: Read + Seek>(
 
         match &box_type {
             b"tkhd" => parse_tkhd(reader, payload_start, box_end, &mut info)?,
+            b"udta" => info.forced = has_forced_kind(reader, payload_start, box_end)?,
             b"mdia" => parse_mdia(reader, payload_start, box_end, &mut info)?,
             _ => {}
         }
@@ -386,11 +396,11 @@ fn parse_trak<R: Read + Seek>(
             && lower != "subtitlehandler"
     });
     let flags = TrackFlags {
-        default: false,
-        forced: false,
         enabled: info.enabled,
-        commentary: false,
-        hearing_impaired: false,
+        // MP4 has no separate default mark: players start with the enabled tracks.
+        default: info.enabled,
+        forced: info.forced,
+        ..Default::default()
     };
 
     match &info.handler {
@@ -405,6 +415,7 @@ fn parse_trak<R: Read + Seek>(
                 width: info.width,
                 height: info.height,
                 bit_depth: info.bit_depth,
+                chroma: info.chroma,
                 hdr: info.hdr,
                 fps: None,
                 language,
@@ -447,6 +458,39 @@ fn parse_trak<R: Read + Seek>(
     }
 
     Ok(())
+}
+
+/// Forced subtitles carry a `kind` box with the DASH role `forced-subtitle`.
+fn has_forced_kind<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Result<bool, String> {
+    let mut pos = start;
+    let mut boxes = 0u32;
+    while pos.saturating_add(8) <= end && boxes < 64 {
+        boxes += 1;
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
+        let Some((box_type, header_len, box_size)) = read_box_header(reader, pos, end)? else {
+            break;
+        };
+        let box_end = pos.saturating_add(box_size).min(end);
+        if &box_type == b"kind" {
+            let len = box_end.saturating_sub(pos + header_len).min(512);
+            let mut payload = vec![0u8; len as usize];
+            reader.read_exact(&mut payload).map_err(|e| e.to_string())?;
+            // Version and flags, then two NUL-terminated strings: scheme and value.
+            let mut parts = payload.get(4..).unwrap_or(&[]).split(|b| *b == 0);
+            if parts.next() == Some(b"urn:mpeg:dash:role:2011")
+                && matches!(parts.next(), Some(b"forced-subtitle" | b"forced_subtitle"))
+            {
+                return Ok(true);
+            }
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    Ok(false)
 }
 
 fn parse_tkhd<R: Read + Seek>(
@@ -704,9 +748,13 @@ fn parse_stsd<R: Read + Seek>(
                             let mut data = [0u8; 256];
                             let data = &mut data[..len];
                             if reader.read_exact(data).is_ok() {
+                                let params =
+                                    detect_video_params_from_codec_private(&info.codec, data);
                                 if info.bit_depth.is_none() {
-                                    info.bit_depth =
-                                        detect_bit_depth_from_codec_private(&info.codec, data);
+                                    info.bit_depth = params.bit_depth;
+                                }
+                                if info.chroma.is_none() {
+                                    info.chroma = params.chroma;
                                 }
                                 if &ctype == b"vpcC" && data.len() >= 9 {
                                     let transfer = data[8];
@@ -716,15 +764,13 @@ fn parse_stsd<R: Read + Seek>(
                                 }
                             }
                         }
-                        b"colr" => {
+                        b"colr" if cend.saturating_sub(cpayload) >= 10 => {
                             // nclx: 4B subtype + 2B primaries + 2B transfer + 2B matrix
-                            if cend.saturating_sub(cpayload) >= 10 {
-                                let mut buf = [0u8; 10];
-                                if reader.read_exact(&mut buf).is_ok() && &buf[0..4] == b"nclx" {
-                                    let transfer = u16::from_be_bytes([buf[6], buf[7]]);
-                                    if transfer == 16 || transfer == 18 {
-                                        info.hdr = true;
-                                    }
+                            let mut buf = [0u8; 10];
+                            if reader.read_exact(&mut buf).is_ok() && &buf[0..4] == b"nclx" {
+                                let transfer = u16::from_be_bytes([buf[6], buf[7]]);
+                                if transfer == 16 || transfer == 18 {
+                                    info.hdr = true;
                                 }
                             }
                         }
@@ -737,25 +783,28 @@ fn parse_stsd<R: Read + Seek>(
                 }
             }
         }
-        b"soun" => {
+        b"soun" if entry_end.saturating_sub(payload_start) >= 28 => {
             // AudioSampleEntry: 6B reserved + 2B data_ref_idx + 8B reserved + 2B channels + 2B sampleSize + 4B predef + 4B sampleRate (16.16 fixed)
-            if entry_end.saturating_sub(payload_start) >= 28 {
-                reader
-                    .seek(SeekFrom::Start(payload_start + 16))
-                    .map_err(|e| e.to_string())?;
-                let mut buf = [0u8; 12];
-                reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
-                let ch = u16::from_be_bytes([buf[0], buf[1]]);
-                let sr = u16::from_be_bytes([buf[8], buf[9]]);
-                if ch > 0 && ch <= 32 {
-                    info.channels = Some(ch as u8);
-                }
-                if sr > 0 {
-                    info.sample_rate = Some(u32::from(sr));
-                }
+            reader
+                .seek(SeekFrom::Start(payload_start + 16))
+                .map_err(|e| e.to_string())?;
+            let mut buf = [0u8; 12];
+            reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+            let ch = u16::from_be_bytes([buf[0], buf[1]]);
+            let sr = u16::from_be_bytes([buf[8], buf[9]]);
+            if ch > 0 && ch <= 32 {
+                info.channels = Some(ch as u8);
+            }
+            if sr > 0 {
+                info.sample_rate = Some(u32::from(sr));
             }
         }
         _ => {}
+    }
+
+    if &info.handler == b"vide" && matches!(info.codec.as_str(), "vp8" | "mpeg4") {
+        info.bit_depth = Some(8);
+        info.chroma = Some(ChromaFormat::Yuv420);
     }
 
     Ok(())
