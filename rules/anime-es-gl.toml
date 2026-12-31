@@ -1,0 +1,44 @@
+# Regla de ejemplo: conservar japonés, español y gallego, corregir 'und' -> 'glg',
+# marcar español como default y emparejar subtítulos externos por episodio.
+
+name = "Limpieza Anime (jpn + spa + glg)"
+description = "Mantiene jpn/spa/glg, reetiqueta und como glg, marca spa como default y añade .srt/.ass externos."
+
+# Pistas de audio a conservar (vacío = conservar todas)
+keep_audio_languages = ["jpn", "spa", "glg"]
+# Pistas de subtítulos a conservar (vacío = conservar todas)
+keep_subtitle_languages = ["spa", "glg", "jpn", "eng"]
+
+# Quitar pistas de audio/subtítulos en idiomas no incluidos arriba
+drop_unmatched_audio = true
+drop_unmatched_subtitles = true
+
+# Orden preferido de pistas de audio y subtítulos
+preferred_audio_order = ["jpn", "spa", "glg"]
+preferred_subtitle_order = ["spa", "glg", "eng"]
+
+# Flags default/forced por idioma
+default_audio_language = "jpn"
+default_subtitle_language = "spa"
+clear_other_defaults = true
+
+# Emparejar e incorporar subtítulos externos (.srt/.ass/.vtt) por episodio/nombre
+attach_external_subtitles = true
+external_subtitle_default_language = "spa"
+
+# Seguridad: guardar copia de seguridad antes de reemplazar
+keep_backup = true
+
+# Reetiquetado de idiomas (ISO 639-2) antes de filtrar
+[remap_languages]
+und = "glg"
+
+# Renombrado opcional de títulos de pista por idioma
+[audio_titles]
+jpn = "Japonés (Original)"
+spa = "Español"
+glg = "Galego"
+
+[subtitle_titles]
+spa = "Español"
+glg = "Galego"

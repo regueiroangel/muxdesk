@@ -1,0 +1,18 @@
+[package]
+name = "muxdesk-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native GPU desktop workshop for lossless video, MKV, audio, and subtitle management"
+
+[[bin]]
+name = "muxdesk-gui"
+path = "src/main.rs"
+
+[dependencies]
+muxdesk-core.workspace = true
+eframe.workspace = true
+egui_extras.workspace = true
+rfd.workspace = true
+toml.workspace = true
+serde_json.workspace = true

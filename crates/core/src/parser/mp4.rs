@@ -1,0 +1,816 @@
+use crate::model::{
+    AudioTrack, ContainerKind, MediaFile, ParserSource, SubtitleTrack, TrackFlags, VideoTrack,
+    is_bitmap_subtitle_codec, normalize_language,
+};
+use crate::parser::ebml::detect_bit_depth_from_codec_private;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// Fast pure-Rust ISO BMFF (MP4 / M4V / MOV) metadata parser.
+/// Jumps straight past `mdat` boxes and reads only `moov` -> `mvhd` & `trak` atoms.
+pub fn parse_mp4(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<MediaFile, String> {
+    let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let mut reader = BufReader::with_capacity(32 * 1024, file);
+
+    let container = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(ContainerKind::from_extension)
+        .unwrap_or(ContainerKind::Mp4);
+
+    let mut duration_ms: Option<u64> = None;
+    let mut title: Option<String> = None;
+    let mut video_tracks = Vec::new();
+    let mut audio_tracks = Vec::new();
+    let mut subtitle_tracks = Vec::new();
+    let mut found_moov = false;
+
+    let mut pos = 0u64;
+    while pos.saturating_add(8) <= size_bytes {
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
+        let Some((box_type, header_len, box_size)) = read_box_header(&mut reader, pos, size_bytes)?
+        else {
+            break;
+        };
+        let box_end = pos.saturating_add(box_size).min(size_bytes);
+        let payload_start = pos.saturating_add(header_len);
+        if &box_type == b"moov" {
+            found_moov = true;
+            parse_moov(
+                &mut reader,
+                payload_start,
+                box_end,
+                &mut duration_ms,
+                &mut title,
+                &mut video_tracks,
+                &mut audio_tracks,
+                &mut subtitle_tracks,
+            )?;
+            break;
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+
+    if !found_moov {
+        return Err("MP4/MOV missing moov atom".to_string());
+    }
+
+    // Mark first track of each type as default if none explicitly marked
+    if let Some(v) = video_tracks.first_mut() {
+        v.flags.default = true;
+    }
+    if let Some(a) = audio_tracks.first_mut() {
+        a.flags.default = true;
+    }
+
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    Ok(MediaFile {
+        path: path.to_path_buf(),
+        file_name,
+        size_bytes,
+        mtime_secs,
+        container,
+        duration_ms,
+        title,
+        video_tracks,
+        audio_tracks,
+        subtitle_tracks,
+        attachments: Vec::new(),
+        external_subtitles: Vec::new(),
+        parser_source: ParserSource::NativeMp4,
+        parse_warning: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_moov<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    duration_ms: &mut Option<u64>,
+    title: &mut Option<String>,
+    video_tracks: &mut Vec<VideoTrack>,
+    audio_tracks: &mut Vec<AudioTrack>,
+    subtitle_tracks: &mut Vec<SubtitleTrack>,
+) -> Result<(), String> {
+    let mut pos = start;
+    let mut track_index = 0u32;
+    let mut boxes = 0u32;
+    while pos.saturating_add(8) <= end && boxes < 4096 {
+        boxes += 1;
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
+        let Some((box_type, header_len, box_size)) = read_box_header(reader, pos, end)? else {
+            break;
+        };
+        let box_end = pos.saturating_add(box_size).min(end);
+        let payload_start = pos.saturating_add(header_len);
+
+        match &box_type {
+            b"mvhd" => {
+                *duration_ms = parse_mvhd(reader, payload_start, box_end)?;
+            }
+            b"trak" => {
+                parse_trak(
+                    reader,
+                    payload_start,
+                    box_end,
+                    track_index,
+                    video_tracks,
+                    audio_tracks,
+                    subtitle_tracks,
+                )?;
+                track_index += 1;
+            }
+            b"udta" => parse_udta(reader, payload_start, box_end, title)?,
+            b"meta" => parse_meta(reader, payload_start, box_end, title)?,
+            _ => {}
+        }
+
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    Ok(())
+}
+
+fn parse_udta<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    title: &mut Option<String>,
+) -> Result<(), String> {
+    let mut pos = start;
+    let mut boxes = 0u32;
+    while pos.saturating_add(8) <= end && boxes < 256 {
+        boxes += 1;
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
+        let Some((box_type, header_len, box_size)) = read_box_header(reader, pos, end)? else {
+            break;
+        };
+        let box_end = pos.saturating_add(box_size).min(end);
+        let payload_start = pos.saturating_add(header_len);
+        match &box_type {
+            b"meta" => parse_meta(reader, payload_start, box_end, title)?,
+            b"ilst" => parse_ilst(reader, payload_start, box_end, title)?,
+            _ => {}
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    Ok(())
+}
+
+fn parse_meta<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    title: &mut Option<String>,
+) -> Result<(), String> {
+    let mut content_start = start;
+    // ISO `meta` is a FullBox: detect 4-byte version/flags; QuickTime variants may omit it.
+    if end.saturating_sub(start) >= 4 {
+        reader
+            .seek(SeekFrom::Start(start))
+            .map_err(|e| e.to_string())?;
+        let mut vf = [0u8; 4];
+        reader.read_exact(&mut vf).map_err(|e| e.to_string())?;
+        if vf == [0, 0, 0, 0] {
+            content_start = start + 4;
+        }
+    }
+    let mut pos = content_start;
+    let mut boxes = 0u32;
+    while pos.saturating_add(8) <= end && boxes < 256 {
+        boxes += 1;
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
+        let Some((box_type, header_len, box_size)) = read_box_header(reader, pos, end)? else {
+            break;
+        };
+        let box_end = pos.saturating_add(box_size).min(end);
+        let payload_start = pos.saturating_add(header_len);
+        if &box_type == b"ilst" {
+            parse_ilst(reader, payload_start, box_end, title)?;
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    Ok(())
+}
+
+fn parse_ilst<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    title: &mut Option<String>,
+) -> Result<(), String> {
+    let mut pos = start;
+    let mut boxes = 0u32;
+    while pos.saturating_add(8) <= end && boxes < 256 {
+        boxes += 1;
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
+        let Some((box_type, header_len, box_size)) = read_box_header(reader, pos, end)? else {
+            break;
+        };
+        let box_end = pos.saturating_add(box_size).min(end);
+        let payload_start = pos.saturating_add(header_len);
+        if title.is_none() && (&box_type == b"\xa9nam" || &box_type == b"name") {
+            let mut cpos = payload_start;
+            let mut children = 0u32;
+            while cpos.saturating_add(8) <= box_end && children < 32 {
+                children += 1;
+                reader
+                    .seek(SeekFrom::Start(cpos))
+                    .map_err(|e| e.to_string())?;
+                let Some((ctype, chdr, csize)) = read_box_header(reader, cpos, box_end)? else {
+                    break;
+                };
+                let cend = cpos.saturating_add(csize).min(box_end);
+                let cpayload = cpos.saturating_add(chdr);
+                if &ctype == b"data" {
+                    let data_len = cend.saturating_sub(cpayload);
+                    if data_len > 8 {
+                        // `data`: 4-byte type indicator + 4-byte locale, then UTF-8 text.
+                        reader
+                            .seek(SeekFrom::Start(cpayload + 8))
+                            .map_err(|e| e.to_string())?;
+                        let len = (data_len - 8).min(512) as usize;
+                        let mut buf = vec![0u8; len];
+                        if reader.read_exact(&mut buf).is_ok() {
+                            let trimmed = buf
+                                .iter()
+                                .position(|&b| b == 0)
+                                .map(|idx| &buf[..idx])
+                                .unwrap_or(&buf);
+                            let s = String::from_utf8_lossy(trimmed).trim().to_string();
+                            if !s.is_empty() {
+                                *title = Some(s);
+                            }
+                        }
+                    }
+                }
+                if cend <= cpos {
+                    break;
+                }
+                cpos = cend;
+            }
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    Ok(())
+}
+
+fn parse_mvhd<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Result<Option<u64>, String> {
+    if end.saturating_sub(start) < 24 {
+        return Ok(None);
+    }
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| e.to_string())?;
+    let mut version_flags = [0u8; 4];
+    reader
+        .read_exact(&mut version_flags)
+        .map_err(|e| e.to_string())?;
+    let version = version_flags[0];
+    let (timescale, duration) = if version == 1 {
+        let mut buf = [0u8; 28];
+        if end.saturating_sub(start) < 32 {
+            return Ok(None);
+        }
+        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        let ts = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]) as u64;
+        let dur = u64::from_be_bytes([
+            buf[20], buf[21], buf[22], buf[23], buf[24], buf[25], buf[26], buf[27],
+        ]);
+        (ts, dur)
+    } else {
+        let mut buf = [0u8; 16];
+        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        let ts = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]) as u64;
+        let dur = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]) as u64;
+        (ts, dur)
+    };
+    if timescale == 0 {
+        return Ok(None);
+    }
+    Ok(Some((duration.saturating_mul(1000)) / timescale))
+}
+
+#[derive(Default)]
+struct TrakInfo {
+    track_id: u32,
+    enabled: bool,
+    handler: [u8; 4],
+    handler_name: Option<String>,
+    language: Option<String>,
+    codec_raw: String,
+    codec: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    bit_depth: Option<u8>,
+    hdr: bool,
+    channels: Option<u8>,
+    sample_rate: Option<u32>,
+}
+
+fn parse_trak<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    track_index: u32,
+    video_tracks: &mut Vec<VideoTrack>,
+    audio_tracks: &mut Vec<AudioTrack>,
+    subtitle_tracks: &mut Vec<SubtitleTrack>,
+) -> Result<(), String> {
+    let mut info = TrakInfo {
+        track_id: track_index + 1,
+        enabled: true,
+        ..Default::default()
+    };
+
+    let mut pos = start;
+    let mut boxes = 0u32;
+    while pos.saturating_add(8) <= end && boxes < 256 {
+        boxes += 1;
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
+        let Some((box_type, header_len, box_size)) = read_box_header(reader, pos, end)? else {
+            break;
+        };
+        let box_end = pos.saturating_add(box_size).min(end);
+        let payload_start = pos.saturating_add(header_len);
+
+        match &box_type {
+            b"tkhd" => parse_tkhd(reader, payload_start, box_end, &mut info)?,
+            b"mdia" => parse_mdia(reader, payload_start, box_end, &mut info)?,
+            _ => {}
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+
+    let language = normalize_language(info.language.as_deref().unwrap_or("und"));
+    let title = info.handler_name.filter(|s| {
+        let lower = s.to_ascii_lowercase();
+        !lower.is_empty()
+            && lower != "videohandler"
+            && lower != "soundhandler"
+            && lower != "subtitlehandler"
+    });
+    let flags = TrackFlags {
+        default: false,
+        forced: false,
+        enabled: info.enabled,
+        commentary: false,
+        hearing_impaired: false,
+    };
+
+    match &info.handler {
+        b"vide" => {
+            let stream_index = video_tracks.len() as u32;
+            video_tracks.push(VideoTrack {
+                track_index,
+                stream_index,
+                track_number: info.track_id,
+                codec: info.codec,
+                codec_raw: info.codec_raw,
+                width: info.width,
+                height: info.height,
+                bit_depth: info.bit_depth,
+                hdr: info.hdr,
+                fps: None,
+                language,
+                title,
+                flags,
+            });
+        }
+        b"soun" => {
+            let stream_index = audio_tracks.len() as u32;
+            audio_tracks.push(AudioTrack {
+                track_index,
+                stream_index,
+                track_number: info.track_id,
+                codec: info.codec,
+                codec_raw: info.codec_raw,
+                channels: info.channels,
+                sample_rate: info.sample_rate,
+                bit_depth: None,
+                language,
+                title,
+                flags,
+            });
+        }
+        b"sbtl" | b"subt" | b"text" => {
+            let is_bitmap = is_bitmap_subtitle_codec(&info.codec);
+            let stream_index = subtitle_tracks.len() as u32;
+            subtitle_tracks.push(SubtitleTrack {
+                track_index,
+                stream_index,
+                track_number: info.track_id,
+                codec: info.codec,
+                codec_raw: info.codec_raw,
+                is_bitmap,
+                language,
+                title,
+                flags,
+            });
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn parse_tkhd<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    info: &mut TrakInfo,
+) -> Result<(), String> {
+    if end.saturating_sub(start) < 24 {
+        return Ok(());
+    }
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| e.to_string())?;
+    let mut vf = [0u8; 4];
+    reader.read_exact(&mut vf).map_err(|e| e.to_string())?;
+    let version = vf[0];
+    info.enabled = (vf[3] & 0x01) != 0;
+
+    let id_offset = if version == 1 { 20 } else { 12 };
+    if end.saturating_sub(start) >= id_offset + 4 {
+        reader
+            .seek(SeekFrom::Start(start.saturating_add(id_offset)))
+            .map_err(|e| e.to_string())?;
+        let mut id_buf = [0u8; 4];
+        reader.read_exact(&mut id_buf).map_err(|e| e.to_string())?;
+        info.track_id = u32::from_be_bytes(id_buf);
+    }
+    Ok(())
+}
+
+fn parse_mdia<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    info: &mut TrakInfo,
+) -> Result<(), String> {
+    let mut pos = start;
+    let mut boxes = 0u32;
+    while pos.saturating_add(8) <= end && boxes < 512 {
+        boxes += 1;
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
+        let Some((box_type, header_len, box_size)) = read_box_header(reader, pos, end)? else {
+            break;
+        };
+        let box_end = pos.saturating_add(box_size).min(end);
+        let payload_start = pos.saturating_add(header_len);
+
+        match &box_type {
+            b"mdhd" => parse_mdhd(reader, payload_start, box_end, info)?,
+            b"elng" => {
+                let payload_len = box_end.saturating_sub(payload_start);
+                if payload_len > 4 {
+                    reader
+                        .seek(SeekFrom::Start(payload_start + 4))
+                        .map_err(|e| e.to_string())?;
+                    let len = payload_len.saturating_sub(4).min(64) as usize;
+                    let mut buf = [0u8; 64];
+                    let buf = &mut buf[..len];
+                    reader.read_exact(buf).map_err(|e| e.to_string())?;
+                    let s = String::from_utf8_lossy(buf)
+                        .trim_matches('\0')
+                        .trim()
+                        .to_string();
+                    if !s.is_empty() {
+                        info.language = Some(s);
+                    }
+                }
+            }
+            b"hdlr" => parse_hdlr(reader, payload_start, box_end, info)?,
+            b"minf" => parse_container(reader, payload_start, box_end, info, 0)?,
+            _ => {}
+        }
+
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    Ok(())
+}
+
+fn parse_container<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    info: &mut TrakInfo,
+    depth: u32,
+) -> Result<(), String> {
+    // Bound recursive stbl nesting so a crafted file cannot blow the stack.
+    if depth > 16 {
+        return Ok(());
+    }
+    let mut pos = start;
+    let mut boxes = 0u32;
+    while pos.saturating_add(8) <= end && boxes < 512 {
+        boxes += 1;
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
+        let Some((box_type, header_len, box_size)) = read_box_header(reader, pos, end)? else {
+            break;
+        };
+        let box_end = pos.saturating_add(box_size).min(end);
+        let payload_start = pos.saturating_add(header_len);
+        match &box_type {
+            b"stbl" => parse_container(reader, payload_start, box_end, info, depth + 1)?,
+            b"stsd" => parse_stsd(reader, payload_start, box_end, info)?,
+            _ => {}
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    Ok(())
+}
+
+fn parse_mdhd<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    info: &mut TrakInfo,
+) -> Result<(), String> {
+    if end.saturating_sub(start) < 24 {
+        return Ok(());
+    }
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| e.to_string())?;
+    let mut vf = [0u8; 4];
+    reader.read_exact(&mut vf).map_err(|e| e.to_string())?;
+    let version = vf[0];
+    let lang_offset = if version == 1 { 32 } else { 20 };
+    if end.saturating_sub(start) < lang_offset + 2 {
+        return Ok(());
+    }
+    reader
+        .seek(SeekFrom::Start(start.saturating_add(lang_offset)))
+        .map_err(|e| e.to_string())?;
+    let mut lang_bytes = [0u8; 2];
+    reader
+        .read_exact(&mut lang_bytes)
+        .map_err(|e| e.to_string())?;
+    let packed = u16::from_be_bytes(lang_bytes);
+    let c1 = (((packed >> 10) & 0x1F) as u8).wrapping_add(0x60) as char;
+    let c2 = (((packed >> 5) & 0x1F) as u8).wrapping_add(0x60) as char;
+    let c3 = ((packed & 0x1F) as u8).wrapping_add(0x60) as char;
+    if c1.is_ascii_lowercase() && c2.is_ascii_lowercase() && c3.is_ascii_lowercase() {
+        let lang: String = [c1, c2, c3].into_iter().collect();
+        if info.language.is_none() {
+            info.language = Some(lang);
+        }
+    }
+    Ok(())
+}
+
+fn parse_hdlr<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    info: &mut TrakInfo,
+) -> Result<(), String> {
+    if end.saturating_sub(start) < 24 {
+        return Ok(());
+    }
+    reader
+        .seek(SeekFrom::Start(start + 8))
+        .map_err(|e| e.to_string())?;
+    reader
+        .read_exact(&mut info.handler)
+        .map_err(|e| e.to_string())?;
+    // Track name starts at offset 24
+    if end > start.saturating_add(24) {
+        reader
+            .seek(SeekFrom::Start(start + 24))
+            .map_err(|e| e.to_string())?;
+        let name_len = end.saturating_sub(start + 24).min(256) as usize;
+        let mut buf = [0u8; 256];
+        let buf = &mut buf[..name_len];
+        reader.read_exact(buf).map_err(|e| e.to_string())?;
+        // Handle both C-string (MP4) and Pascal-string (MOV)
+        let slice = if !buf.is_empty() && usize::from(buf[0]) + 1 == buf.len() {
+            &buf[1..]
+        } else {
+            buf.iter()
+                .position(|&b| b == 0)
+                .map(|idx| &buf[..idx])
+                .unwrap_or(buf)
+        };
+        let s = String::from_utf8_lossy(slice).trim().to_string();
+        if !s.is_empty() {
+            info.handler_name = Some(s);
+        }
+    }
+    Ok(())
+}
+
+fn parse_stsd<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    info: &mut TrakInfo,
+) -> Result<(), String> {
+    if end.saturating_sub(start) < 16 {
+        return Ok(());
+    }
+    // Skip 4B version/flags + 4B entry_count
+    let entry_pos = start + 8;
+    reader
+        .seek(SeekFrom::Start(entry_pos))
+        .map_err(|e| e.to_string())?;
+    let Some((fourcc, header_len, entry_size)) = read_box_header(reader, entry_pos, end)? else {
+        return Ok(());
+    };
+    let entry_end = entry_pos.saturating_add(entry_size).min(end);
+    let payload_start = entry_pos.saturating_add(header_len);
+
+    let raw = String::from_utf8_lossy(&fourcc).trim().to_string();
+    info.codec = normalize_mp4_fourcc(&fourcc);
+    info.codec_raw = raw;
+
+    match &info.handler {
+        b"vide" => {
+            // VisualSampleEntry: 6B reserved + 2B data_ref_idx + 16B predef/res + 2B width + 2B height ... total 78B before child boxes
+            if entry_end.saturating_sub(payload_start) >= 78 {
+                reader
+                    .seek(SeekFrom::Start(payload_start + 24))
+                    .map_err(|e| e.to_string())?;
+                let mut wh = [0u8; 4];
+                reader.read_exact(&mut wh).map_err(|e| e.to_string())?;
+                info.width = Some(u32::from(u16::from_be_bytes([wh[0], wh[1]])));
+                info.height = Some(u32::from(u16::from_be_bytes([wh[2], wh[3]])));
+
+                // Parse child boxes inside VisualSampleEntry (`avcC`, `hvcC`, `av1C`, `vpcC`, `colr`)
+                let mut cpos = payload_start + 78;
+                let mut children = 0u32;
+                while cpos.saturating_add(8) <= entry_end && children < 128 {
+                    children += 1;
+                    reader
+                        .seek(SeekFrom::Start(cpos))
+                        .map_err(|e| e.to_string())?;
+                    let Some((ctype, chdr, csize)) = read_box_header(reader, cpos, entry_end)?
+                    else {
+                        break;
+                    };
+                    let cend = cpos.saturating_add(csize).min(entry_end);
+                    let cpayload = cpos.saturating_add(chdr);
+                    match &ctype {
+                        b"hvcC" | b"avcC" | b"av1C" | b"vpcC" => {
+                            let available = cend.saturating_sub(cpayload);
+                            let len = available.min(256) as usize;
+                            let mut data = [0u8; 256];
+                            let data = &mut data[..len];
+                            if reader.read_exact(data).is_ok() {
+                                if info.bit_depth.is_none() {
+                                    info.bit_depth =
+                                        detect_bit_depth_from_codec_private(&info.codec, data);
+                                }
+                                if &ctype == b"vpcC" && data.len() >= 9 {
+                                    let transfer = data[8];
+                                    if transfer == 16 || transfer == 18 {
+                                        info.hdr = true;
+                                    }
+                                }
+                            }
+                        }
+                        b"colr" => {
+                            // nclx: 4B subtype + 2B primaries + 2B transfer + 2B matrix
+                            if cend.saturating_sub(cpayload) >= 10 {
+                                let mut buf = [0u8; 10];
+                                if reader.read_exact(&mut buf).is_ok() && &buf[0..4] == b"nclx" {
+                                    let transfer = u16::from_be_bytes([buf[6], buf[7]]);
+                                    if transfer == 16 || transfer == 18 {
+                                        info.hdr = true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if cend <= cpos {
+                        break;
+                    }
+                    cpos = cend;
+                }
+            }
+        }
+        b"soun" => {
+            // AudioSampleEntry: 6B reserved + 2B data_ref_idx + 8B reserved + 2B channels + 2B sampleSize + 4B predef + 4B sampleRate (16.16 fixed)
+            if entry_end.saturating_sub(payload_start) >= 28 {
+                reader
+                    .seek(SeekFrom::Start(payload_start + 16))
+                    .map_err(|e| e.to_string())?;
+                let mut buf = [0u8; 12];
+                reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                let ch = u16::from_be_bytes([buf[0], buf[1]]);
+                let sr = u16::from_be_bytes([buf[8], buf[9]]);
+                if ch > 0 && ch <= 32 {
+                    info.channels = Some(ch as u8);
+                }
+                if sr > 0 {
+                    info.sample_rate = Some(u32::from(sr));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn normalize_mp4_fourcc(fourcc: &[u8; 4]) -> String {
+    match fourcc {
+        b"avc1" | b"avc3" => "h264".to_string(),
+        b"hvc1" | b"hev1" => "hevc".to_string(),
+        b"av01" => "av1".to_string(),
+        b"vp09" => "vp9".to_string(),
+        b"vp08" => "vp8".to_string(),
+        b"mp4v" => "mpeg4".to_string(),
+        b"mp4a" => "aac".to_string(),
+        b"ac-3" => "ac3".to_string(),
+        b"ec-3" => "eac3".to_string(),
+        b"Opus" | b"opus" => "opus".to_string(),
+        b"fLaC" => "flac".to_string(),
+        b"mlpa" => "truehd".to_string(),
+        b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => "dts".to_string(),
+        b"tx3g" | b"text" => "mov_text".to_string(),
+        b"wvtt" => "webvtt".to_string(),
+        b"mp4s" => "vobsub".to_string(),
+        _ => String::from_utf8_lossy(fourcc).trim().to_ascii_lowercase(),
+    }
+}
+
+fn read_box_header<R: Read>(
+    reader: &mut R,
+    pos: u64,
+    limit: u64,
+) -> Result<Option<([u8; 4], u64, u64)>, String> {
+    if pos.saturating_add(8) > limit {
+        return Ok(None);
+    }
+    let mut hdr = [0u8; 8];
+    reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+    let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    if size32 == 1 {
+        if pos.saturating_add(16) > limit {
+            return Ok(None);
+        }
+        let mut ext = [0u8; 8];
+        reader.read_exact(&mut ext).map_err(|e| e.to_string())?;
+        let size64 = u64::from_be_bytes(ext);
+        if size64 < 16 {
+            return Ok(None);
+        }
+        Ok(Some((box_type, 16, size64)))
+    } else if size32 == 0 {
+        Ok(Some((box_type, 8, limit.saturating_sub(pos))))
+    } else if size32 < 8 {
+        Ok(None)
+    } else {
+        Ok(Some((box_type, 8, size32)))
+    }
+}

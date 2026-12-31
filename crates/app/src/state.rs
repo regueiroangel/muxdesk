@@ -1,0 +1,2316 @@
+use eframe::egui;
+use muxdesk_core::{
+    AutoAlignProposal, BatchRule, ClipOutcome, ClipPreset, ClipRequest, CompatStatus,
+    DirectPlayProfile, DirectPlayReport, FilePlan, JellyfinConfig, MediaFile, MetadataCache,
+    PreviewFrame, RemuxOptions, RemuxOutcome, ScanOptions, ScanProgress, SubtitleCue,
+    SubtitleDocument, SyncResult, ToolAvailability, WaveformData, builtin_profiles, cues_near,
+    evaluate_directplay, execute_batch_plans, export_clip, extract_internal_subtitle,
+    extract_preview_frame, extract_short_audio_preview, extract_waveform, format_timecode,
+    load_cached_waveform, load_jellyfin_config, load_profile_from_file, parse_subtitle_file,
+    parse_timecode, plan_file, play_short_preview_external, propose_auto_align, rollback_backup,
+    save_cached_waveform, save_jellyfin_config, scan_directory, shift_internal_subtitle_lossless,
+    shift_subtitle_file, test_connection, trigger_library_refresh,
+};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightTab {
+    Inspector,
+    BatchEditor,
+    Clips,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusFilter {
+    All,
+    DirectPlay,
+    DirectStream,
+    Transcode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    Name,
+    Duration,
+    Size,
+    Video,
+    Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubtitleTarget {
+    /// 0-based subtitle stream ordinal (`0:s:<sub_index>`), not container stream id.
+    Internal {
+        sub_index: u32,
+    },
+    External {
+        path: PathBuf,
+    },
+}
+
+impl SubtitleTarget {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Internal { sub_index } => format!("internal:{sub_index}"),
+            Self::External { path } => format!("external:{}", path.display()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncDragMode {
+    Pan,
+    Offset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JellyfinOperation {
+    Test,
+    Refresh,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileEntry {
+    pub media: MediaFile,
+    pub report: DirectPlayReport,
+}
+
+#[derive(Debug)]
+pub enum BgEvent {
+    ToolsDetected(ToolAvailability),
+    FolderPicked(PathBuf),
+    ProfileLoaded(Result<DirectPlayProfile, String>),
+    RuleLoaded(Result<BatchRule, String>),
+    ScanProgress(ScanProgress),
+    ScanFinished {
+        root: PathBuf,
+        files: Vec<MediaFile>,
+        errors: Vec<(PathBuf, String)>,
+        cache_hits: usize,
+        elapsed_ms: u128,
+        cancelled: bool,
+    },
+    RemuxFileProgress {
+        index: usize,
+        total: usize,
+        file_name: String,
+        fraction: f32,
+        stage: String,
+    },
+    RemuxFileOutcome(RemuxOutcome),
+    RemuxFinished {
+        cancelled: bool,
+    },
+    WaveformProgress {
+        file_path: PathBuf,
+        audio_stream_index: u32,
+        fraction: f32,
+    },
+    WaveformLoaded {
+        file_path: PathBuf,
+        audio_stream_index: u32,
+        result: Result<WaveformData, String>,
+    },
+    SyncDocLoaded {
+        file_path: PathBuf,
+        target_key: String,
+        result: Result<SubtitleDocument, String>,
+    },
+    AutoAlignDone {
+        file_path: PathBuf,
+        result: Result<AutoAlignProposal, String>,
+    },
+    SyncApplied {
+        file_path: PathBuf,
+        target_key: String,
+        internal: bool,
+        result: Result<SyncResult, String>,
+    },
+    PreviewFrameReady {
+        request_id: u64,
+        file_path: PathBuf,
+        result: Result<PreviewFrame, String>,
+    },
+    AudioPreviewDone(Result<(), String>),
+    ClipProgress {
+        fraction: f32,
+        stage: String,
+    },
+    ClipDone(ClipOutcome),
+    JellyfinDone {
+        operation: JellyfinOperation,
+        result: Result<String, String>,
+    },
+}
+
+/// Editable text fields backing the BatchRule editor UI so users can type smoothly.
+#[derive(Debug, Clone)]
+pub struct RuleFormDraft {
+    pub name: String,
+    pub keep_audio_csv: String,
+    pub keep_subs_csv: String,
+    pub drop_unmatched_audio: bool,
+    pub drop_unmatched_subs: bool,
+    pub drop_bitmap_subs: bool,
+    pub remap_from: String,
+    pub remap_to: String,
+    pub audio_order_csv: String,
+    pub sub_order_csv: String,
+    pub default_audio_lang: String,
+    pub default_sub_lang: String,
+    pub forced_sub_lang: String,
+    pub clear_other_defaults: bool,
+    pub attach_external_subs: bool,
+    pub ext_sub_default_lang: String,
+    pub keep_backup: bool,
+}
+
+impl RuleFormDraft {
+    pub fn from_rule(rule: &BatchRule) -> Self {
+        let (remap_from, remap_to) = rule
+            .remap_languages
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .unwrap_or_default();
+        Self {
+            name: rule.name.clone(),
+            keep_audio_csv: rule.keep_audio_languages.join(", "),
+            keep_subs_csv: rule.keep_subtitle_languages.join(", "),
+            drop_unmatched_audio: rule.drop_unmatched_audio,
+            drop_unmatched_subs: rule.drop_unmatched_subtitles,
+            drop_bitmap_subs: rule.drop_bitmap_subtitles,
+            remap_from,
+            remap_to,
+            audio_order_csv: rule.preferred_audio_order.join(", "),
+            sub_order_csv: rule.preferred_subtitle_order.join(", "),
+            default_audio_lang: rule.default_audio_language.clone().unwrap_or_default(),
+            default_sub_lang: rule.default_subtitle_language.clone().unwrap_or_default(),
+            forced_sub_lang: rule.forced_subtitle_language.clone().unwrap_or_default(),
+            clear_other_defaults: rule.clear_other_defaults,
+            attach_external_subs: rule.attach_external_subtitles,
+            ext_sub_default_lang: rule.external_subtitle_default_language.clone(),
+            keep_backup: rule.keep_backup,
+        }
+    }
+
+    pub fn to_rule(&self, base: &BatchRule) -> BatchRule {
+        let mut rule = base.clone();
+        rule.name = self.name.trim().to_string();
+        rule.keep_audio_languages = split_csv(&self.keep_audio_csv);
+        rule.keep_subtitle_languages = split_csv(&self.keep_subs_csv);
+        rule.drop_unmatched_audio = self.drop_unmatched_audio;
+        rule.drop_unmatched_subtitles = self.drop_unmatched_subs;
+        rule.drop_bitmap_subtitles = self.drop_bitmap_subs;
+        rule.remap_languages = BTreeMap::new();
+        if !self.remap_from.trim().is_empty() && !self.remap_to.trim().is_empty() {
+            rule.remap_languages.insert(
+                self.remap_from.trim().to_string(),
+                self.remap_to.trim().to_string(),
+            );
+        }
+        rule.preferred_audio_order = split_csv(&self.audio_order_csv);
+        rule.preferred_subtitle_order = split_csv(&self.sub_order_csv);
+        rule.default_audio_language = opt_str(&self.default_audio_lang);
+        rule.default_subtitle_language = opt_str(&self.default_sub_lang);
+        rule.forced_subtitle_language = opt_str(&self.forced_sub_lang);
+        rule.clear_other_defaults = self.clear_other_defaults;
+        rule.attach_external_subtitles = self.attach_external_subs;
+        rule.external_subtitle_default_language = if self.ext_sub_default_lang.trim().is_empty() {
+            "und".to_string()
+        } else {
+            self.ext_sub_default_lang.trim().to_string()
+        };
+        rule.keep_backup = self.keep_backup;
+        rule
+    }
+}
+
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn opt_str(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct FilterCacheKey {
+    entries_rev: u64,
+    search: String,
+    status: StatusFilter,
+    sort: SortColumn,
+    asc: bool,
+}
+
+fn default_subtitle_target(media: &MediaFile) -> Option<SubtitleTarget> {
+    if let Some((idx, _)) = media
+        .subtitle_tracks
+        .iter()
+        .enumerate()
+        .find(|(_, s)| !s.is_bitmap)
+    {
+        return Some(SubtitleTarget::Internal {
+            sub_index: idx as u32,
+        });
+    }
+    if let Some((idx, _)) = media.subtitle_tracks.iter().enumerate().next() {
+        return Some(SubtitleTarget::Internal {
+            sub_index: idx as u32,
+        });
+    }
+    media
+        .external_subtitles
+        .first()
+        .map(|ext| SubtitleTarget::External {
+            path: ext.path.clone(),
+        })
+}
+
+fn target_is_valid(media: &MediaFile, target: &SubtitleTarget) -> bool {
+    match target {
+        SubtitleTarget::Internal { sub_index } => {
+            (*sub_index as usize) < media.subtitle_tracks.len()
+        }
+        SubtitleTarget::External { path } => {
+            media.external_subtitles.iter().any(|ext| &ext.path == path)
+        }
+    }
+}
+
+pub struct AppState {
+    pub tx: Sender<BgEvent>,
+    pub rx: Receiver<BgEvent>,
+
+    pub tools: Option<ToolAvailability>,
+    pub show_tool_banner: bool,
+
+    pub folder_input: String,
+    pub current_folder: Option<PathBuf>,
+    pub entries: Vec<FileEntry>,
+    pub scan_errors: Vec<(PathBuf, String)>,
+    pub scan_elapsed_ms: Option<u128>,
+    pub scan_cache_hits: usize,
+
+    pub is_scanning: bool,
+    pub scan_progress: Option<ScanProgress>,
+    pub scan_cancel: Option<Arc<AtomicBool>>,
+
+    pub profiles: Vec<DirectPlayProfile>,
+    pub selected_profile_idx: usize,
+
+    pub search_query: String,
+    pub focus_search: bool,
+    pub status_filter: StatusFilter,
+
+    pub entries_rev: u64,
+    pub sort_column: SortColumn,
+    pub sort_asc: bool,
+    pub cached_filtered_indices: Vec<usize>,
+    filter_cache_key: Option<FilterCacheKey>,
+    pub scroll_to_active: bool,
+
+    pub active_file_path: Option<PathBuf>,
+    pub checked_paths: HashSet<PathBuf>,
+    pub right_tab: RightTab,
+
+    pub rule: BatchRule,
+    pub rule_draft: RuleFormDraft,
+    pub dry_run_plans: Vec<FilePlan>,
+    pub plans_dirty: bool,
+    pub batch_workers: usize,
+
+    pub is_remuxing: bool,
+    pub remux_cancel: Option<Arc<AtomicBool>>,
+    pub remux_progress_text: String,
+    pub remux_progress_frac: f32,
+    pub remux_outcomes: Vec<RemuxOutcome>,
+    pub expanded_log_idx: Option<usize>,
+
+    pub toast_message: Option<(String, bool)>,
+
+    // --- Phase 2: waveform + subtitle sync panel ---
+    pub show_sync_panel: bool,
+    pub sync_file_path: Option<PathBuf>,
+    pub sync_audio_stream_index: u32,
+    pub sync_target: Option<SubtitleTarget>,
+    pub sync_doc: Option<SubtitleDocument>,
+    pub sync_doc_key: Option<String>,
+    pub sync_doc_loading_key: Option<String>,
+    pub sync_doc_failed_key: Option<String>,
+    pub sync_doc_error: Option<String>,
+    pub sync_offset_ms: i64,
+    pub waveform: Option<WaveformData>,
+    /// Precomputed max-pool LOD levels of `waveform.peaks` (2x, 4x, 8x…).
+    /// Avoids rescanning millions of peaks on every waveform repaint.
+    pub waveform_lod: Vec<Vec<f32>>,
+    pub waveform_key: Option<(PathBuf, u32)>,
+    pub waveform_loading_key: Option<(PathBuf, u32)>,
+    pub waveform_failed_key: Option<(PathBuf, u32)>,
+    pub waveform_cancel: Option<Arc<AtomicBool>>,
+    pub waveform_progress: f32,
+    pub waveform_error: Option<String>,
+    pub waveform_peaks_per_sec: u32,
+    pub sync_view_start_ms: f64,
+    pub sync_view_span_ms: f64,
+    pub sync_cursor_ms: i64,
+    pub sync_drag_mode: Option<SyncDragMode>,
+    pub sync_drag_remainder_ms: f64,
+    pub sync_auto_running: bool,
+    pub sync_auto_proposal: Option<AutoAlignProposal>,
+    pub sync_auto_error: Option<String>,
+    pub sync_apply_running: bool,
+    pub sync_last_result: Option<(String, bool)>,
+    sync_near_key: Option<String>,
+    sync_near_offset_ms: i64,
+    sync_near_cursor_ms: i64,
+    pub sync_near_cues: Vec<SubtitleCue>,
+
+    // --- Phase 3: quick preview ---
+    pub show_preview: bool,
+    pub preview_ms: u64,
+    pub preview_request_id: u64,
+    pub preview_in_flight: bool,
+    pub preview_requested_ms: Option<u64>,
+    pub preview_error: Option<String>,
+    pub preview_error_ms: Option<u64>,
+    pub preview_scrubbing: bool,
+    pub preview_last_scrub_at: Option<Instant>,
+    pub preview_frame: Option<PreviewFrame>,
+    pub preview_frame_tex: Option<egui::TextureHandle>,
+    pub preview_tex_ms: u64,
+    pub preview_tex_path: Option<PathBuf>,
+    pub preview_cancel: Option<Arc<AtomicBool>>,
+    pub preview_audio_running: bool,
+    pub preview_audio_msg: Option<(String, bool)>,
+
+    // --- Phase 3: clips ---
+    pub clip_in_ms: Option<u64>,
+    pub clip_out_ms: Option<u64>,
+    pub clip_in_text: String,
+    pub clip_out_text: String,
+    pub clip_preset: ClipPreset,
+    pub clip_audio_idx: Option<u32>,
+    pub clip_output_path: String,
+    pub clip_output_auto: bool,
+    pub clip_exporting: bool,
+    pub clip_cancel: Option<Arc<AtomicBool>>,
+    pub clip_progress: f32,
+    pub clip_stage: String,
+    pub clip_last_outcome: Option<ClipOutcome>,
+
+    // --- Jellyfin hook ---
+    pub jellyfin: JellyfinConfig,
+    pub jellyfin_library_id_text: String,
+    pub jellyfin_api_key_visible: bool,
+    pub jellyfin_busy: bool,
+    pub jellyfin_status: Option<(String, bool)>,
+    pub jellyfin_op_in_flight: Option<JellyfinOperation>,
+}
+
+impl AppState {
+    pub fn new(initial_folder: Option<PathBuf>) -> Self {
+        let (tx, rx) = mpsc::channel();
+
+        // Detect ffmpeg / ffprobe / mkvmerge / alass off the UI thread at startup
+        let tx_tools = tx.clone();
+        thread::spawn(move || {
+            let detected = ToolAvailability::detect();
+            let _ = tx_tools.send(BgEvent::ToolsDetected(detected));
+        });
+
+        let profiles = builtin_profiles();
+        let default_profile_idx = profiles
+            .iter()
+            .position(|p| p.id == "vaapi_modest")
+            .unwrap_or(0);
+        let rule = BatchRule::default();
+        let rule_draft = RuleFormDraft::from_rule(&rule);
+        let jellyfin = load_jellyfin_config();
+        let jellyfin_library_id_text = jellyfin.library_id.clone().unwrap_or_default();
+
+        let mut state = Self {
+            tx,
+            rx,
+            tools: None,
+            show_tool_banner: true,
+            folder_input: initial_folder
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            current_folder: None,
+            entries: Vec::new(),
+            scan_errors: Vec::new(),
+            scan_elapsed_ms: None,
+            scan_cache_hits: 0,
+            is_scanning: false,
+            scan_progress: None,
+            scan_cancel: None,
+            profiles,
+            selected_profile_idx: default_profile_idx,
+            search_query: String::new(),
+            focus_search: false,
+            status_filter: StatusFilter::All,
+            entries_rev: 0,
+            sort_column: SortColumn::Name,
+            sort_asc: true,
+            cached_filtered_indices: Vec::new(),
+            filter_cache_key: None,
+            scroll_to_active: false,
+            active_file_path: None,
+            checked_paths: HashSet::new(),
+            right_tab: RightTab::Inspector,
+            rule,
+            rule_draft,
+            dry_run_plans: Vec::new(),
+            plans_dirty: true,
+            batch_workers: 2,
+            is_remuxing: false,
+            remux_cancel: None,
+            remux_progress_text: String::new(),
+            remux_progress_frac: 0.0,
+            remux_outcomes: Vec::new(),
+            expanded_log_idx: None,
+            toast_message: None,
+            show_sync_panel: false,
+            sync_file_path: None,
+            sync_audio_stream_index: 0,
+            sync_target: None,
+            sync_doc: None,
+            sync_doc_key: None,
+            sync_doc_loading_key: None,
+            sync_doc_failed_key: None,
+            sync_doc_error: None,
+            sync_offset_ms: 0,
+            waveform: None,
+            waveform_lod: Vec::new(),
+            waveform_key: None,
+            waveform_loading_key: None,
+            waveform_failed_key: None,
+            waveform_cancel: None,
+            waveform_progress: 0.0,
+            waveform_error: None,
+            waveform_peaks_per_sec: 25,
+            sync_view_start_ms: 0.0,
+            sync_view_span_ms: 60_000.0,
+            sync_cursor_ms: 0,
+            sync_drag_mode: None,
+            sync_drag_remainder_ms: 0.0,
+            sync_auto_running: false,
+            sync_auto_proposal: None,
+            sync_auto_error: None,
+            sync_apply_running: false,
+            sync_last_result: None,
+            sync_near_key: None,
+            sync_near_offset_ms: 0,
+            sync_near_cursor_ms: 0,
+            sync_near_cues: Vec::new(),
+            show_preview: false,
+            preview_ms: 0,
+            preview_request_id: 0,
+            preview_in_flight: false,
+            preview_requested_ms: None,
+            preview_error: None,
+            preview_error_ms: None,
+            preview_scrubbing: false,
+            preview_last_scrub_at: None,
+            preview_frame: None,
+            preview_frame_tex: None,
+            preview_tex_ms: 0,
+            preview_tex_path: None,
+            preview_cancel: None,
+            preview_audio_running: false,
+            preview_audio_msg: None,
+            clip_in_ms: None,
+            clip_out_ms: None,
+            clip_in_text: String::new(),
+            clip_out_text: String::new(),
+            clip_preset: ClipPreset::LosslessCopy,
+            clip_audio_idx: None,
+            clip_output_path: String::new(),
+            clip_output_auto: true,
+            clip_exporting: false,
+            clip_cancel: None,
+            clip_progress: 0.0,
+            clip_stage: String::new(),
+            clip_last_outcome: None,
+            jellyfin,
+            jellyfin_library_id_text,
+            jellyfin_api_key_visible: false,
+            jellyfin_busy: false,
+            jellyfin_status: None,
+            jellyfin_op_in_flight: None,
+        };
+
+        if let Some(dir) = initial_folder {
+            state.start_scan(dir);
+        }
+        state
+    }
+
+    pub fn active_profile(&self) -> &DirectPlayProfile {
+        &self.profiles[self
+            .selected_profile_idx
+            .min(self.profiles.len().saturating_sub(1))]
+    }
+
+    pub fn reevaluate_all_directplay(&mut self) {
+        let profile = self.active_profile().clone();
+        for entry in &mut self.entries {
+            entry.report = evaluate_directplay(&entry.media, &profile);
+        }
+        self.entries_rev = self.entries_rev.wrapping_add(1);
+    }
+
+    /// Recompute the filtered + sorted row index cache only when relevant inputs change.
+    pub fn ensure_filtered_cache(&mut self) {
+        let needs_recompute = match &self.filter_cache_key {
+            Some(key) => {
+                key.entries_rev != self.entries_rev
+                    || key.search != self.search_query
+                    || key.status != self.status_filter
+                    || key.sort != self.sort_column
+                    || key.asc != self.sort_asc
+            }
+            None => true,
+        };
+        if !needs_recompute {
+            return;
+        }
+
+        let q = self.search_query.trim().to_ascii_lowercase();
+        self.cached_filtered_indices.clear();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let status_ok = match self.status_filter {
+                StatusFilter::All => true,
+                StatusFilter::DirectPlay => entry.report.status == CompatStatus::DirectPlay,
+                StatusFilter::DirectStream => entry.report.status == CompatStatus::DirectStream,
+                StatusFilter::Transcode => entry.report.status == CompatStatus::Transcode,
+            };
+            if !status_ok {
+                continue;
+            }
+            if !q.is_empty() {
+                let matches = entry.media.file_name.to_ascii_lowercase().contains(&q)
+                    || entry
+                        .media
+                        .primary_video_summary()
+                        .to_ascii_lowercase()
+                        .contains(&q)
+                    || entry
+                        .media
+                        .audio_summary()
+                        .to_ascii_lowercase()
+                        .contains(&q)
+                    || entry
+                        .media
+                        .subtitle_summary()
+                        .to_ascii_lowercase()
+                        .contains(&q);
+                if !matches {
+                    continue;
+                }
+            }
+            self.cached_filtered_indices.push(idx);
+        }
+
+        let entries = &self.entries;
+        let sort = self.sort_column;
+        let asc = self.sort_asc;
+        self.cached_filtered_indices.sort_by(|&a, &b| {
+            let ea = &entries[a];
+            let eb = &entries[b];
+            let ord = match sort {
+                SortColumn::Name => ea
+                    .media
+                    .file_name
+                    .to_ascii_lowercase()
+                    .cmp(&eb.media.file_name.to_ascii_lowercase()),
+                SortColumn::Duration => ea
+                    .media
+                    .duration_ms
+                    .unwrap_or(0)
+                    .cmp(&eb.media.duration_ms.unwrap_or(0)),
+                SortColumn::Size => ea.media.size_bytes.cmp(&eb.media.size_bytes),
+                SortColumn::Video => ea
+                    .media
+                    .primary_video_summary()
+                    .to_ascii_lowercase()
+                    .cmp(&eb.media.primary_video_summary().to_ascii_lowercase()),
+                SortColumn::Status => {
+                    status_rank(ea.report.status).cmp(&status_rank(eb.report.status))
+                }
+            };
+            let ord = if asc { ord } else { ord.reverse() };
+            ord.then_with(|| {
+                ea.media
+                    .file_name
+                    .to_ascii_lowercase()
+                    .cmp(&eb.media.file_name.to_ascii_lowercase())
+            })
+        });
+
+        self.filter_cache_key = Some(FilterCacheKey {
+            entries_rev: self.entries_rev,
+            search: self.search_query.clone(),
+            status: self.status_filter,
+            sort: self.sort_column,
+            asc: self.sort_asc,
+        });
+    }
+
+    pub fn toggle_sort(&mut self, column: SortColumn) {
+        if self.sort_column == column {
+            self.sort_asc = !self.sort_asc;
+        } else {
+            self.sort_column = column;
+            self.sort_asc = true;
+        }
+    }
+
+    pub fn navigate_selection(&mut self, delta: i32) {
+        self.ensure_filtered_cache();
+        if self.cached_filtered_indices.is_empty() {
+            return;
+        }
+        let current_pos = self.active_file_path.as_ref().and_then(|p| {
+            self.cached_filtered_indices
+                .iter()
+                .position(|&idx| &self.entries[idx].media.path == p)
+        });
+        let next_pos = match current_pos {
+            Some(pos) => {
+                (pos as i32 + delta).clamp(0, self.cached_filtered_indices.len() as i32 - 1)
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    self.cached_filtered_indices.len() as i32 - 1
+                }
+            }
+        } as usize;
+        let idx = self.cached_filtered_indices[next_pos];
+        let path = self.entries[idx].media.path.clone();
+        self.select_active_path(path);
+        self.scroll_to_active = true;
+    }
+
+    pub fn select_active_path(&mut self, path: PathBuf) {
+        if self.active_file_path.as_ref() == Some(&path) {
+            return;
+        }
+        self.active_file_path = Some(path);
+        self.plans_dirty = true;
+        self.reset_file_scoped_state();
+    }
+
+    pub fn active_entry(&self) -> Option<&FileEntry> {
+        let path = self.active_file_path.as_ref()?;
+        self.entries.iter().find(|e| &e.media.path == path)
+    }
+
+    /// Reset transient per-file UI/background state when the active file changes.
+    fn reset_file_scoped_state(&mut self) {
+        self.cancel_preview_inflight();
+        self.preview_ms = 0;
+        self.preview_requested_ms = None;
+        self.preview_error = None;
+        self.preview_error_ms = None;
+        self.preview_frame = None;
+        self.preview_frame_tex = None;
+        self.preview_tex_ms = 0;
+        self.preview_tex_path = None;
+        self.preview_audio_msg = None;
+        self.preview_audio_running = false;
+
+        self.clip_audio_idx = None;
+        self.clip_last_outcome = None;
+        self.clip_output_auto = true;
+        let duration = self.active_entry().and_then(|e| e.media.duration_ms);
+        self.clip_in_ms = Some(0);
+        self.clip_in_text = format_timecode(0);
+        if let Some(dur) = duration {
+            self.clip_out_ms = Some(dur);
+            self.clip_out_text = format_timecode(dur);
+        } else {
+            self.clip_out_ms = None;
+            self.clip_out_text.clear();
+        }
+        self.update_clip_output_suggestion();
+    }
+
+    pub fn start_folder_picker(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("Abrir carpeta de vídeos")
+                .pick_folder()
+            {
+                let _ = tx.send(BgEvent::FolderPicked(dir));
+            }
+        });
+    }
+
+    pub fn start_load_profile_dialog(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Cargar perfil DirectPlay (TOML/JSON)")
+                .add_filter("Perfiles", &["toml", "json"])
+                .pick_file()
+            {
+                let res = load_profile_from_file(&path);
+                let _ = tx.send(BgEvent::ProfileLoaded(res));
+            }
+        });
+    }
+
+    pub fn start_load_rule_dialog(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Cargar regla por lote (TOML/JSON)")
+                .add_filter("Reglas", &["toml", "json"])
+                .pick_file()
+            {
+                let res = BatchRule::load_from_file(&path);
+                let _ = tx.send(BgEvent::RuleLoaded(res));
+            }
+        });
+    }
+
+    pub fn save_rule_dialog(&mut self) {
+        self.sync_rule_from_draft();
+        let rule_clone = self.rule.clone();
+        if let Ok(toml_str) = rule_clone.to_toml_pretty() {
+            thread::spawn(move || {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Guardar regla por lote (TOML)")
+                    .set_file_name("regla-muxdesk.toml")
+                    .add_filter("TOML", &["toml"])
+                    .save_file()
+                {
+                    let _ = std::fs::write(path, toml_str);
+                }
+            });
+            self.toast_message = Some(("Diálogo para guardar regla abierto.".into(), false));
+        }
+    }
+
+    pub fn start_scan(&mut self, dir: PathBuf) {
+        if let Some(prev) = self.scan_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        if !dir.exists() {
+            self.toast_message = Some((format!("La ruta no existe: {}", dir.display()), true));
+            return;
+        }
+        self.folder_input = dir.display().to_string();
+        self.current_folder = Some(dir.clone());
+        self.is_scanning = true;
+        self.scan_progress = None;
+        self.toast_message = None;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_cancel = Some(cancel.clone());
+        let tx = self.tx.clone();
+        let allow_ffprobe = self
+            .tools
+            .as_ref()
+            .map(|t| t.ffprobe.available)
+            .unwrap_or(false);
+
+        thread::spawn(move || {
+            let cache = MetadataCache::open_default().ok();
+            let opts = ScanOptions {
+                recursive: true,
+                use_cache: true,
+                allow_ffprobe_fallback: allow_ffprobe,
+                ..Default::default()
+            };
+            let tx_prog = tx.clone();
+            let res = scan_directory(
+                &dir,
+                &opts,
+                cache.as_ref(),
+                Some(&cancel),
+                Some(&move |prog| {
+                    let _ = tx_prog.send(BgEvent::ScanProgress(prog));
+                }),
+            );
+            let _ = tx.send(BgEvent::ScanFinished {
+                root: res.root,
+                files: res.files,
+                errors: res.errors,
+                cache_hits: res.cache_hits,
+                elapsed_ms: res.elapsed_ms,
+                cancelled: res.cancelled,
+            });
+        });
+    }
+
+    pub fn cancel_scan(&mut self) {
+        if let Some(cancel) = &self.scan_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn sync_rule_from_draft(&mut self) {
+        self.rule = self.rule_draft.to_rule(&self.rule);
+        self.plans_dirty = true;
+    }
+
+    pub fn recompute_dry_run_if_needed(&mut self) {
+        if !self.plans_dirty {
+            return;
+        }
+        self.plans_dirty = false;
+        let targets: Vec<&MediaFile> = if !self.checked_paths.is_empty() {
+            self.entries
+                .iter()
+                .filter(|e| self.checked_paths.contains(&e.media.path))
+                .map(|e| &e.media)
+                .collect()
+        } else if let Some(active) = self.active_entry() {
+            vec![&active.media]
+        } else {
+            Vec::new()
+        };
+
+        self.dry_run_plans = targets
+            .into_iter()
+            .map(|m| plan_file(m, &self.rule))
+            .collect();
+    }
+
+    pub fn start_batch_remux(&mut self) {
+        if self.is_remuxing {
+            return;
+        }
+        self.sync_rule_from_draft();
+        self.recompute_dry_run_if_needed();
+
+        let plans: Vec<FilePlan> = self
+            .dry_run_plans
+            .iter()
+            .filter(|p| p.has_changes)
+            .cloned()
+            .collect();
+
+        if plans.is_empty() {
+            self.toast_message = Some((
+                "No hay cambios pendientes en los archivos seleccionados.".into(),
+                false,
+            ));
+            return;
+        }
+
+        let Some(tools) = self.tools.clone() else {
+            self.toast_message = Some(("Esperando detección de herramientas...".into(), true));
+            return;
+        };
+
+        self.is_remuxing = true;
+        self.remux_outcomes.clear();
+        self.expanded_log_idx = None;
+        self.remux_progress_frac = 0.0;
+        self.remux_progress_text = format!("Iniciando lote ({} archivos)...", plans.len());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.remux_cancel = Some(cancel.clone());
+        let tx = self.tx.clone();
+        let keep_backup = self.rule.keep_backup;
+        let workers = self.batch_workers.clamp(1, 4);
+
+        thread::spawn(move || {
+            let cache = MetadataCache::open_default().ok();
+            let opts = RemuxOptions {
+                keep_backup,
+                dry_run: false,
+                force_engine: None,
+            };
+            let total = plans.len();
+            let tx_prog = tx.clone();
+            let outcomes = execute_batch_plans(
+                &plans,
+                &tools,
+                &opts,
+                cache.as_ref(),
+                Some(cancel.as_ref()),
+                Some(&move |idx, tot, p| {
+                    let overall = ((idx.saturating_sub(1)) as f32 + p.fraction) / tot.max(1) as f32;
+                    let _ = tx_prog.send(BgEvent::RemuxFileProgress {
+                        index: idx,
+                        total: tot,
+                        file_name: p.file_name,
+                        fraction: overall.clamp(0.0, 1.0),
+                        stage: p.stage,
+                    });
+                }),
+                workers,
+            );
+            for outcome in outcomes {
+                let _ = tx.send(BgEvent::RemuxFileOutcome(outcome));
+            }
+            let _ = tx.send(BgEvent::RemuxFinished {
+                cancelled: cancel.load(Ordering::Relaxed),
+            });
+            let _ = total;
+        });
+    }
+
+    pub fn cancel_remux(&mut self) {
+        if let Some(c) = &self.remux_cancel {
+            c.store(true, Ordering::Relaxed);
+            self.remux_progress_text = "Cancelando de forma segura...".to_string();
+        }
+    }
+
+    pub fn rollback_outcome(&mut self, idx: usize) {
+        let Some(outcome) = self.remux_outcomes.get(idx) else {
+            return;
+        };
+        let Some(backup) = outcome.backup_path.clone() else {
+            return;
+        };
+        let source = outcome.source_path.clone();
+        match rollback_backup(&source, &backup) {
+            Ok(()) => {
+                if let Ok(cache) = MetadataCache::open_default() {
+                    let _ = cache.invalidate(&source);
+                }
+                if let Some(o) = self.remux_outcomes.get_mut(idx) {
+                    o.backup_path = None;
+                    o.log
+                        .push_str("\n[ROLLBACK] Original restaurado desde copia de seguridad.");
+                }
+                self.toast_message = Some((
+                    format!("Rollback completado para {}", source.display()),
+                    false,
+                ));
+                if let Some(dir) = self.current_folder.clone() {
+                    self.start_scan(dir);
+                }
+            }
+            Err(err) => {
+                self.toast_message = Some((format!("Error en rollback: {err}"), true));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Subtitle synchronization / waveform
+    // ------------------------------------------------------------------
+
+    pub fn sync_target_key(&self) -> Option<String> {
+        self.sync_target.as_ref().map(SubtitleTarget::key)
+    }
+
+    fn reset_sync_for_file(&mut self, path: PathBuf) {
+        if let Some(prev) = self.waveform_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let (default_target, duration_ms, default_audio) = {
+            let Some(entry) = self.entries.iter().find(|e| e.media.path == path) else {
+                return;
+            };
+            let default_audio = entry
+                .media
+                .audio_tracks
+                .iter()
+                .position(|a| a.flags.default)
+                .unwrap_or(0) as u32;
+            (
+                default_subtitle_target(&entry.media),
+                entry.media.duration_ms,
+                default_audio,
+            )
+        };
+        self.sync_file_path = Some(path.clone());
+        self.sync_audio_stream_index = default_audio;
+        self.sync_target = default_target;
+        self.sync_doc = None;
+        self.sync_doc_key = None;
+        self.sync_doc_loading_key = None;
+        self.sync_doc_failed_key = None;
+        self.sync_doc_error = None;
+        self.sync_offset_ms = 0;
+        self.waveform = None;
+        self.waveform_lod.clear();
+        self.waveform_key = None;
+        self.waveform_loading_key = None;
+        self.waveform_failed_key = None;
+        self.waveform_cancel = None;
+        self.waveform_progress = 0.0;
+        self.waveform_error = None;
+        self.sync_view_start_ms = 0.0;
+        let span = duration_ms.unwrap_or(60_000).max(1000) as f64;
+        self.sync_view_span_ms = span;
+        self.sync_cursor_ms = 0;
+        self.sync_drag_mode = None;
+        self.sync_drag_remainder_ms = 0.0;
+        self.sync_auto_running = false;
+        self.sync_auto_proposal = None;
+        self.sync_auto_error = None;
+        self.sync_apply_running = false;
+        self.sync_last_result = None;
+        self.sync_near_key = None;
+        self.sync_near_cues.clear();
+    }
+
+    pub fn set_sync_audio_index(&mut self, idx: u32) {
+        if self.sync_audio_stream_index == idx {
+            return;
+        }
+        if let Some(prev) = self.waveform_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.sync_audio_stream_index = idx;
+        self.waveform = None;
+        self.waveform_lod.clear();
+        self.waveform_key = None;
+        self.waveform_loading_key = None;
+        self.waveform_failed_key = None;
+        self.waveform_progress = 0.0;
+        self.waveform_error = None;
+    }
+
+    pub fn set_sync_target(&mut self, target: Option<SubtitleTarget>) {
+        if self.sync_target == target {
+            return;
+        }
+        self.sync_target = target;
+        self.sync_doc = None;
+        self.sync_doc_key = None;
+        self.sync_doc_loading_key = None;
+        self.sync_doc_failed_key = None;
+        self.sync_doc_error = None;
+        self.sync_offset_ms = 0;
+        self.sync_auto_proposal = None;
+        self.sync_auto_error = None;
+        self.sync_last_result = None;
+        self.sync_near_key = None;
+        self.sync_near_cues.clear();
+        self.sync_auto_running = false;
+    }
+
+    pub fn retry_sync_loads(&mut self) {
+        self.sync_doc_failed_key = None;
+        self.sync_doc_error = None;
+        self.waveform_failed_key = None;
+        self.waveform_error = None;
+    }
+
+    /// Lazily ensure waveform + subtitle document are loaded for the active file,
+    /// spawning background work when needed. Never blocks the UI thread.
+    pub fn ensure_sync_data(&mut self) {
+        let Some(path) = self.active_entry().map(|e| e.media.path.clone()) else {
+            return;
+        };
+        if self.sync_file_path.as_ref() != Some(&path) {
+            self.reset_sync_for_file(path.clone());
+        }
+
+        // Validate audio / subtitle selections against current media metadata.
+        let (audio_len, default_target, needs_target_fix) = {
+            let Some(entry) = self.active_entry() else {
+                return;
+            };
+            let default_target = default_subtitle_target(&entry.media);
+            let needs_fix = match &self.sync_target {
+                Some(t) => !target_is_valid(&entry.media, t),
+                None => default_target.is_some(),
+            };
+            (entry.media.audio_tracks.len(), default_target, needs_fix)
+        };
+        if self.sync_audio_stream_index != 0
+            && (audio_len == 0 || self.sync_audio_stream_index as usize >= audio_len)
+        {
+            self.set_sync_audio_index(0);
+        }
+        if needs_target_fix {
+            self.set_sync_target(default_target);
+        }
+
+        // Subtitle document loading
+        if let Some(target) = self.sync_target.clone() {
+            let key = target.key();
+            let need_doc = self.sync_doc_key.as_deref() != Some(key.as_str())
+                && self.sync_doc_loading_key.as_deref() != Some(key.as_str())
+                && self.sync_doc_failed_key.as_deref() != Some(key.as_str());
+            if need_doc {
+                let tools = self.tools.clone();
+                let can_spawn = match &target {
+                    SubtitleTarget::External { .. } => true,
+                    SubtitleTarget::Internal { .. } => {
+                        tools.is_some() && tools.as_ref().is_some_and(|t| t.ffmpeg.available)
+                    }
+                };
+                if can_spawn {
+                    self.sync_doc_loading_key = Some(key.clone());
+                    self.sync_doc_error = None;
+                    let tx = self.tx.clone();
+                    let video_path = path.clone();
+                    thread::spawn(move || {
+                        let result = match &target {
+                            SubtitleTarget::Internal { sub_index } => match tools.as_ref() {
+                                Some(t) => extract_internal_subtitle(&video_path, *sub_index, t),
+                                None => Err("Esperando detección de herramientas...".to_string()),
+                            },
+                            SubtitleTarget::External { path: sp } => parse_subtitle_file(sp),
+                        };
+                        let _ = tx.send(BgEvent::SyncDocLoaded {
+                            file_path: video_path,
+                            target_key: key,
+                            result,
+                        });
+                    });
+                } else if self.tools.is_some() {
+                    self.sync_doc_failed_key = Some(key.clone());
+                    let msg = "ffmpeg no está instalado; no se pueden extraer subtítulos internos."
+                        .to_string();
+                    self.sync_doc_error = Some(msg.clone());
+                    self.toast_message = Some((msg, true));
+                }
+            }
+        }
+
+        // Waveform loading (cache first, then background extraction)
+        let wkey = (path.clone(), self.sync_audio_stream_index);
+        let need_wave = self.waveform_key.as_ref() != Some(&wkey)
+            && self.waveform_loading_key.as_ref() != Some(&wkey)
+            && self.waveform_failed_key.as_ref() != Some(&wkey);
+        if need_wave && self.tools.is_some() {
+            if let Some(prev) = self.waveform_cancel.take() {
+                prev.store(true, Ordering::Relaxed);
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.waveform_cancel = Some(cancel.clone());
+            self.waveform_loading_key = Some(wkey.clone());
+            self.waveform_progress = 0.0;
+            self.waveform_error = None;
+
+            let tx = self.tx.clone();
+            let path2 = path.clone();
+            let audio_idx = self.sync_audio_stream_index;
+            let pps = self.waveform_peaks_per_sec;
+            let duration_hint = self.active_entry().and_then(|e| e.media.duration_ms);
+            let tools = self.tools.clone();
+            let last_pct = Arc::new(AtomicU32::new(u32::MAX));
+            thread::spawn(move || {
+                if let Some(cached) = load_cached_waveform(&path2, audio_idx, pps) {
+                    let _ = tx.send(BgEvent::WaveformLoaded {
+                        file_path: path2,
+                        audio_stream_index: audio_idx,
+                        result: Ok(cached),
+                    });
+                    return;
+                }
+                let result = match tools.as_ref().filter(|t| t.ffmpeg.available) {
+                    Some(t) => {
+                        let tx_cb = tx.clone();
+                        let path_cb = path2.clone();
+                        let last = last_pct;
+                        let cb = move |frac: f32| {
+                            let pct = (frac.clamp(0.0, 1.0) * 100.0) as u32;
+                            if last.swap(pct, Ordering::Relaxed) != pct {
+                                let _ = tx_cb.send(BgEvent::WaveformProgress {
+                                    file_path: path_cb.clone(),
+                                    audio_stream_index: audio_idx,
+                                    fraction: frac,
+                                });
+                            }
+                        };
+                        let res = extract_waveform(
+                            &path2,
+                            audio_idx,
+                            pps,
+                            duration_hint,
+                            t,
+                            Some(cancel.as_ref()),
+                            Some(&cb),
+                        );
+                        if res.is_ok()
+                            && !cancel.load(Ordering::Relaxed)
+                            && let Ok(ref data) = res
+                        {
+                            let _ = save_cached_waveform(&path2, data);
+                        }
+                        res
+                    }
+                    None => Err(
+                        "ffmpeg no está instalado; no se puede calcular la forma de onda."
+                            .to_string(),
+                    ),
+                };
+                let _ = tx.send(BgEvent::WaveformLoaded {
+                    file_path: path2,
+                    audio_stream_index: audio_idx,
+                    result,
+                });
+            });
+        }
+
+        // Recompute nearby cues only when doc/offset/cursor changed
+        let near_doc_key = self.sync_doc_key.clone();
+        let near_needs = near_doc_key.is_some()
+            && (self.sync_near_key != near_doc_key
+                || self.sync_near_offset_ms != self.sync_offset_ms
+                || self.sync_near_cursor_ms != self.sync_cursor_ms);
+        if near_needs {
+            let cues = self
+                .sync_doc
+                .as_ref()
+                .map(|doc| cues_near(doc, self.sync_cursor_ms, self.sync_offset_ms, 14));
+            if let Some(cues) = cues {
+                self.sync_near_cues = cues;
+                self.sync_near_key = near_doc_key;
+                self.sync_near_offset_ms = self.sync_offset_ms;
+                self.sync_near_cursor_ms = self.sync_cursor_ms;
+            }
+        } else if self.sync_doc.is_none() && self.sync_near_key.is_some() {
+            self.sync_near_key = None;
+            self.sync_near_cues.clear();
+        }
+    }
+
+    pub fn sync_total_ms(&self) -> u64 {
+        let media_ms = self
+            .active_entry()
+            .and_then(|e| e.media.duration_ms)
+            .unwrap_or(0);
+        let wave_ms = self.waveform.as_ref().map(|w| w.duration_ms).unwrap_or(0);
+        let cue_ms = self
+            .sync_doc
+            .as_ref()
+            .and_then(|d| d.cues.last())
+            .map(|c| c.end_ms.saturating_add(self.sync_offset_ms).max(0) as u64)
+            .unwrap_or(0);
+        media_ms.max(wave_ms).max(cue_ms).max(1000)
+    }
+
+    pub fn preview_duration_ms(&self) -> u64 {
+        let media_ms = self
+            .active_entry()
+            .and_then(|e| e.media.duration_ms)
+            .unwrap_or(0);
+        let wave_ms = self.waveform.as_ref().map(|w| w.duration_ms).unwrap_or(0);
+        let cue_ms = self
+            .sync_doc
+            .as_ref()
+            .and_then(|d| d.cues.last())
+            .map(|c| c.end_ms.max(0) as u64)
+            .unwrap_or(0);
+        media_ms.max(wave_ms).max(cue_ms).max(1000)
+    }
+
+    pub fn start_auto_align(&mut self) {
+        if self.sync_auto_running || self.sync_apply_running {
+            return;
+        }
+        let Some(path) = self.active_entry().map(|e| e.media.path.clone()) else {
+            self.toast_message = Some(("Selecciona un vídeo primero.".into(), true));
+            return;
+        };
+        let Some(doc) = self.sync_doc.clone() else {
+            self.toast_message = Some((
+                "Espera a que se cargue el subtítulo para auto-alinear.".into(),
+                true,
+            ));
+            return;
+        };
+        let Some(waveform) = self.waveform.clone() else {
+            self.toast_message = Some((
+                "Espera a que se calcule la forma de onda para auto-alinear.".into(),
+                true,
+            ));
+            return;
+        };
+        let Some(tools) = self.tools.clone() else {
+            self.toast_message = Some(("Esperando detección de herramientas...".into(), true));
+            return;
+        };
+
+        self.sync_auto_running = true;
+        self.sync_auto_proposal = None;
+        self.sync_auto_error = None;
+        self.sync_last_result = None;
+
+        let tx = self.tx.clone();
+        let video_path = path.clone();
+        thread::spawn(move || {
+            let result = propose_auto_align(&video_path, &doc, &waveform, 20_000, &tools);
+            let _ = tx.send(BgEvent::AutoAlignDone {
+                file_path: video_path,
+                result,
+            });
+        });
+    }
+
+    pub fn start_apply_sync_offset(&mut self) {
+        if self.sync_apply_running || self.sync_auto_running {
+            return;
+        }
+        let Some(path) = self.active_entry().map(|e| e.media.path.clone()) else {
+            self.toast_message = Some(("Selecciona un vídeo primero.".into(), true));
+            return;
+        };
+        let Some(target) = self.sync_target.clone() else {
+            self.toast_message = Some((
+                "No hay subtítulo seleccionado para aplicar el desplazamiento.".into(),
+                true,
+            ));
+            return;
+        };
+        if self.sync_offset_ms == 0 {
+            self.toast_message = Some(("Offset actual es 0 ms; nada que aplicar.".into(), false));
+            return;
+        }
+        let Some(tools) = self.tools.clone() else {
+            self.toast_message = Some(("Esperando detección de herramientas...".into(), true));
+            return;
+        };
+        if matches!(target, SubtitleTarget::Internal { .. }) && !tools.ffmpeg.available {
+            self.toast_message = Some((
+                "ffmpeg no está instalado; necesario para desplazar subtítulos internos.".into(),
+                true,
+            ));
+            return;
+        }
+
+        self.sync_apply_running = true;
+        self.sync_auto_proposal = None;
+        self.sync_last_result = None;
+
+        let offset_ms = self.sync_offset_ms;
+        let keep_backup = self.rule.keep_backup;
+        let tx = self.tx.clone();
+        let video_path = path.clone();
+        let target_key = target.key();
+        let internal = matches!(target, SubtitleTarget::Internal { .. });
+        thread::spawn(move || {
+            let result = match &target {
+                SubtitleTarget::Internal { sub_index } => shift_internal_subtitle_lossless(
+                    &video_path,
+                    *sub_index,
+                    offset_ms,
+                    keep_backup,
+                    &tools,
+                ),
+                SubtitleTarget::External { path: sub_path } => {
+                    let backup_result = if keep_backup && sub_path.exists() {
+                        let bak = PathBuf::from(format!("{}.bak", sub_path.display()));
+                        if bak.exists() {
+                            Ok(Some(bak))
+                        } else {
+                            std::fs::copy(sub_path, &bak)
+                                .map(|_| Some(bak))
+                                .map_err(|e| format!("no se pudo crear copia de seguridad: {e}"))
+                        }
+                    } else {
+                        Ok(None)
+                    };
+                    match backup_result {
+                        Err(e) => Err(e),
+                        Ok(backup) => {
+                            shift_subtitle_file(sub_path, sub_path, offset_ms).map(|mut res| {
+                                if let Some(b) = backup {
+                                    res.log
+                                        .push_str(&format!(" Copia de seguridad: {}", b.display()));
+                                }
+                                res
+                            })
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(BgEvent::SyncApplied {
+                file_path: video_path,
+                target_key,
+                internal,
+                result,
+            });
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Quick preview
+    // ------------------------------------------------------------------
+
+    fn cancel_preview_inflight(&mut self) {
+        if let Some(cancel) = self.preview_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.preview_in_flight = false;
+        self.preview_scrubbing = false;
+        self.preview_last_scrub_at = None;
+    }
+
+    pub fn toggle_preview(&mut self) {
+        if self.show_preview {
+            self.show_preview = false;
+            self.cancel_preview_inflight();
+            // Release the GPU preview texture and any pending decoded frame promptly.
+            self.preview_frame = None;
+            self.preview_frame_tex = None;
+            self.preview_tex_path = None;
+            self.preview_tex_ms = 0;
+            self.preview_requested_ms = None;
+        } else {
+            if self.active_entry().is_none() {
+                self.toast_message = Some((
+                    "Selecciona un vídeo para abrir la vista previa.".into(),
+                    true,
+                ));
+                return;
+            }
+            self.show_preview = true;
+            self.preview_error = None;
+            self.preview_error_ms = None;
+            self.preview_requested_ms = None;
+            self.preview_audio_msg = None;
+            self.preview_last_scrub_at = None;
+            self.preview_scrubbing = false;
+            let duration = self.preview_duration_ms();
+            if self.preview_ms > duration {
+                self.preview_ms = duration;
+            }
+        }
+    }
+
+    pub fn request_preview_now(&mut self) {
+        self.preview_last_scrub_at = None;
+        self.preview_error_ms = None;
+    }
+
+    /// Spawn a debounced single-flight frame extraction for the active video.
+    pub fn ensure_preview_frame(&mut self) {
+        if !self.show_preview {
+            return;
+        }
+        let Some(path) = self.active_entry().map(|e| e.media.path.clone()) else {
+            return;
+        };
+        if self.preview_tex_path.as_ref() != Some(&path) {
+            self.preview_frame_tex = None;
+            self.preview_tex_path = None;
+            self.preview_tex_ms = 0;
+            self.preview_requested_ms = None;
+            self.preview_error = None;
+            self.preview_error_ms = None;
+        }
+        if self.preview_in_flight {
+            return;
+        }
+        let duration = self.preview_duration_ms();
+        if self.preview_ms > duration {
+            self.preview_ms = duration;
+        }
+        let target_ms = self.preview_ms;
+        if self.preview_tex_ms == target_ms && self.preview_tex_path.as_ref() == Some(&path) {
+            return;
+        }
+        if self.preview_error_ms == Some(target_ms) {
+            return;
+        }
+        if self.preview_scrubbing {
+            return;
+        }
+        if let Some(at) = self.preview_last_scrub_at
+            && at.elapsed().as_millis() < 70
+        {
+            return;
+        }
+        let Some(tools) = self.tools.clone() else {
+            return;
+        };
+        if !tools.ffmpeg.available {
+            self.preview_error =
+                Some("ffmpeg no está instalado; no se puede mostrar la vista previa.".to_string());
+            self.preview_error_ms = Some(target_ms);
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.preview_cancel = Some(cancel.clone());
+        self.preview_in_flight = true;
+        self.preview_request_id = self.preview_request_id.wrapping_add(1);
+        let request_id = self.preview_request_id;
+        self.preview_requested_ms = Some(target_ms);
+        self.preview_error = None;
+        let tx = self.tx.clone();
+        let video_path = path.clone();
+        thread::spawn(move || {
+            let result =
+                extract_preview_frame(&video_path, target_ms, 960, &tools, Some(cancel.as_ref()));
+            let _ = tx.send(BgEvent::PreviewFrameReady {
+                request_id,
+                file_path: video_path,
+                result,
+            });
+        });
+    }
+
+    pub fn play_preview_audio(&mut self) {
+        if self.preview_audio_running {
+            return;
+        }
+        let Some(path) = self.active_entry().map(|e| e.media.path.clone()) else {
+            return;
+        };
+        let Some(tools) = self.tools.clone() else {
+            self.preview_audio_msg =
+                Some(("Esperando detección de herramientas...".to_string(), true));
+            return;
+        };
+        if !tools.ffmpeg.available {
+            self.preview_audio_msg = Some((
+                "ffmpeg no está disponible para el preview de audio.".to_string(),
+                true,
+            ));
+            return;
+        }
+        let audio_idx = self.sync_audio_stream_index;
+        let start_ms = self.preview_ms;
+        self.preview_audio_running = true;
+        self.preview_audio_msg = Some(("Preparando audio de 3 segundos...".to_string(), false));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = extract_short_audio_preview(&path, start_ms, 3000, audio_idx, &tools)
+                .and_then(|wav| {
+                    let play_res = play_short_preview_external(&wav);
+                    let _ = std::fs::remove_file(&wav);
+                    play_res
+                });
+            let _ = tx.send(BgEvent::AudioPreviewDone(result));
+        });
+    }
+
+    pub fn active_subtitle_text(&self, at_ms: u64) -> Option<String> {
+        let doc = self.sync_doc.as_ref()?;
+        let at = at_ms as i64;
+        let mut best: Option<&SubtitleCue> = None;
+        for cue in &doc.cues {
+            let start = cue.start_ms.saturating_add(self.sync_offset_ms).max(0);
+            let end = cue
+                .end_ms
+                .saturating_add(self.sync_offset_ms)
+                .max(start + 10);
+            if at >= start && at <= end && best.is_none_or(|b| cue.start_ms >= b.start_ms) {
+                best = Some(cue);
+            }
+        }
+        best.map(|c| c.text.replace("\\N", "\n").replace("\\n", "\n"))
+    }
+
+    // ------------------------------------------------------------------
+    // Clips
+    // ------------------------------------------------------------------
+
+    pub fn set_clip_in(&mut self, ms: u64) {
+        self.clip_in_ms = Some(ms);
+        self.clip_in_text = format_timecode(ms);
+    }
+
+    pub fn set_clip_out(&mut self, ms: u64) {
+        self.clip_out_ms = Some(ms);
+        self.clip_out_text = format_timecode(ms);
+    }
+
+    pub fn clip_preset_tag(preset: ClipPreset) -> &'static str {
+        match preset {
+            ClipPreset::LosslessCopy => "lossless",
+            ClipPreset::Discord10Mb => "discord",
+            ClipPreset::Shorts9x16 => "shorts",
+            ClipPreset::H264VaapiSafe => "h264",
+        }
+    }
+
+    pub fn suggested_clip_output_path(&self) -> String {
+        let Some(entry) = self.active_entry() else {
+            return String::new();
+        };
+        let source = &entry.media.path;
+        let stem = source
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "clip".to_string());
+        let ext = match self.clip_preset {
+            ClipPreset::LosslessCopy => source
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "mkv".to_string()),
+            _ => "mp4".to_string(),
+        };
+        let tag = Self::clip_preset_tag(self.clip_preset);
+        let file_name = format!("{stem}_clip_{tag}.{ext}");
+        source
+            .parent()
+            .map(|p| p.join(&file_name))
+            .unwrap_or_else(|| PathBuf::from(file_name))
+            .display()
+            .to_string()
+    }
+
+    pub fn update_clip_output_suggestion(&mut self) {
+        if self.clip_output_auto {
+            self.clip_output_path = self.suggested_clip_output_path();
+        } else if self.clip_output_path.trim().is_empty() {
+            self.clip_output_path = self.suggested_clip_output_path();
+            self.clip_output_auto = true;
+        }
+    }
+
+    pub fn on_clip_preset_changed(&mut self) {
+        if self.clip_output_auto {
+            self.clip_output_path = self.suggested_clip_output_path();
+        }
+    }
+
+    pub fn parse_clip_range(&self) -> Result<(u64, u64), String> {
+        let start =
+            parse_timecode(&self.clip_in_text).map_err(|e| format!("Inicio inválido: {e}"))?;
+        let end = parse_timecode(&self.clip_out_text).map_err(|e| format!("Fin inválido: {e}"))?;
+        if end <= start {
+            return Err("El fin debe ser mayor que el inicio.".to_string());
+        }
+        Ok((start, end))
+    }
+
+    pub fn start_clip_export(&mut self) {
+        if self.clip_exporting {
+            return;
+        }
+        let Some(entry) = self.active_entry() else {
+            self.toast_message = Some(("Selecciona un vídeo para recortar.".into(), true));
+            return;
+        };
+        let (start_ms, end_ms) = match self.parse_clip_range() {
+            Ok(range) => range,
+            Err(e) => {
+                self.toast_message = Some((e, true));
+                return;
+            }
+        };
+        let output_text = self.clip_output_path.trim().to_string();
+        if output_text.is_empty() {
+            self.toast_message = Some(("Indica una ruta de salida para el clip.".into(), true));
+            return;
+        }
+        let Some(tools) = self.tools.clone() else {
+            self.toast_message = Some(("Esperando detección de herramientas...".into(), true));
+            return;
+        };
+        if !tools.ffmpeg.available {
+            self.toast_message = Some((
+                "ffmpeg no está instalado; necesario para exportar clips.".into(),
+                true,
+            ));
+            return;
+        }
+        let request = ClipRequest {
+            source_path: entry.media.path.clone(),
+            output_path: PathBuf::from(output_text),
+            start_ms,
+            end_ms,
+            preset: self.clip_preset,
+            audio_stream_index: self.clip_audio_idx,
+            subtitle_stream_index: None,
+            use_hw_if_available: true,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.clip_cancel = Some(cancel.clone());
+        self.clip_exporting = true;
+        self.clip_progress = 0.0;
+        self.clip_stage = "Preparando exportación...".to_string();
+        self.clip_last_outcome = None;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let outcome = export_clip(
+                &request,
+                &tools,
+                Some(cancel.as_ref()),
+                Some(&move |fraction, stage| {
+                    let _ = tx_prog.send(BgEvent::ClipProgress {
+                        fraction,
+                        stage: stage.to_string(),
+                    });
+                }),
+            );
+            let _ = tx.send(BgEvent::ClipDone(outcome));
+        });
+    }
+
+    pub fn cancel_clip_export(&mut self) {
+        if let Some(cancel) = &self.clip_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.clip_stage = "Cancelando de forma segura...".to_string();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Jellyfin
+    // ------------------------------------------------------------------
+
+    pub fn build_jellyfin_config_from_ui(&self) -> JellyfinConfig {
+        let library = self.jellyfin_library_id_text.trim();
+        JellyfinConfig {
+            enabled: self.jellyfin.enabled,
+            base_url: self.jellyfin.base_url.trim().to_string(),
+            api_key: self.jellyfin.api_key.trim().to_string(),
+            library_id: if library.is_empty() {
+                None
+            } else {
+                Some(library.to_string())
+            },
+        }
+    }
+
+    pub fn save_jellyfin_from_ui(&mut self) {
+        let cfg = self.build_jellyfin_config_from_ui();
+        match save_jellyfin_config(&cfg) {
+            Ok(()) => {
+                self.jellyfin = cfg;
+                self.jellyfin_status = Some(("Configuración guardada.".to_string(), false));
+                self.toast_message = Some(("Configuración de Jellyfin guardada.".into(), false));
+            }
+            Err(e) => {
+                self.jellyfin_status = Some((format!("No se pudo guardar: {e}"), true));
+                self.toast_message = Some((format!("Error guardando Jellyfin: {e}"), true));
+            }
+        }
+    }
+
+    pub fn start_jellyfin_test(&mut self) {
+        if self.jellyfin_busy {
+            return;
+        }
+        let cfg = self.build_jellyfin_config_from_ui();
+        self.jellyfin_busy = true;
+        self.jellyfin_op_in_flight = Some(JellyfinOperation::Test);
+        self.jellyfin_status = Some(("Probando conexión con Jellyfin...".to_string(), false));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = test_connection(&cfg);
+            let _ = tx.send(BgEvent::JellyfinDone {
+                operation: JellyfinOperation::Test,
+                result,
+            });
+        });
+    }
+
+    pub fn start_jellyfin_refresh(&mut self) {
+        if self.jellyfin_busy {
+            return;
+        }
+        let cfg = self.build_jellyfin_config_from_ui();
+        if cfg.normalized_base_url().is_empty() {
+            self.jellyfin_status = Some(("La URL base de Jellyfin está vacía.".to_string(), true));
+            return;
+        }
+        self.jellyfin_busy = true;
+        self.jellyfin_op_in_flight = Some(JellyfinOperation::Refresh);
+        self.jellyfin_status = Some((
+            "Enviando orden de refresco a Jellyfin...".to_string(),
+            false,
+        ));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = trigger_library_refresh(&cfg);
+            let _ = tx.send(BgEvent::JellyfinDone {
+                operation: JellyfinOperation::Refresh,
+                result,
+            });
+        });
+    }
+
+    fn maybe_trigger_jellyfin_after_batch(&mut self) {
+        if self.jellyfin_busy {
+            return;
+        }
+        let cfg = self.build_jellyfin_config_from_ui();
+        if !cfg.enabled || cfg.normalized_base_url().is_empty() {
+            return;
+        }
+        self.jellyfin_busy = true;
+        self.jellyfin_op_in_flight = Some(JellyfinOperation::Refresh);
+        self.jellyfin_status = Some((
+            "Refrescando biblioteca Jellyfin tras el lote...".to_string(),
+            false,
+        ));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = trigger_library_refresh(&cfg);
+            let _ = tx.send(BgEvent::JellyfinDone {
+                operation: JellyfinOperation::Refresh,
+                result,
+            });
+        });
+    }
+
+    /// True when background work is active and the UI should keep repainting.
+    pub fn has_background_work(&self) -> bool {
+        self.is_scanning
+            || self.is_remuxing
+            || self.tools.is_none()
+            || self.waveform_loading_key.is_some()
+            || self.sync_doc_loading_key.is_some()
+            || self.sync_auto_running
+            || self.sync_apply_running
+            || self.preview_in_flight
+            || self.show_preview
+            || self.preview_audio_running
+            || self.clip_exporting
+            || self.jellyfin_busy
+    }
+
+    /// Drain all background events without ever blocking the UI loop.
+    pub fn poll_events(&mut self) -> bool {
+        let mut received_any = false;
+        while let Ok(ev) = self.rx.try_recv() {
+            received_any = true;
+            match ev {
+                BgEvent::ToolsDetected(tools) => {
+                    self.tools = Some(tools);
+                }
+                BgEvent::FolderPicked(dir) => {
+                    self.start_scan(dir);
+                }
+                BgEvent::ProfileLoaded(res) => match res {
+                    Ok(prof) => {
+                        let name = prof.name.clone();
+                        self.profiles.push(prof);
+                        self.selected_profile_idx = self.profiles.len() - 1;
+                        self.reevaluate_all_directplay();
+                        self.toast_message = Some((format!("Perfil '{name}' cargado."), false));
+                    }
+                    Err(e) => {
+                        self.toast_message = Some((format!("Error cargando perfil: {e}"), true));
+                    }
+                },
+                BgEvent::RuleLoaded(res) => match res {
+                    Ok(rule) => {
+                        let name = rule.name.clone();
+                        self.rule_draft = RuleFormDraft::from_rule(&rule);
+                        self.rule = rule;
+                        self.plans_dirty = true;
+                        self.toast_message = Some((format!("Regla '{name}' cargada."), false));
+                    }
+                    Err(e) => {
+                        self.toast_message = Some((format!("Error cargando regla: {e}"), true));
+                    }
+                },
+                BgEvent::ScanProgress(p) => {
+                    self.scan_progress = Some(p);
+                }
+                BgEvent::ScanFinished {
+                    root,
+                    files,
+                    errors,
+                    cache_hits,
+                    elapsed_ms,
+                    cancelled,
+                } => {
+                    self.is_scanning = false;
+                    self.scan_cancel = None;
+                    if !cancelled {
+                        let profile = self.active_profile().clone();
+                        self.current_folder = Some(root);
+                        let previous_active = self.active_file_path.clone();
+                        self.entries = files
+                            .into_iter()
+                            .map(|media| {
+                                let report = evaluate_directplay(&media, &profile);
+                                FileEntry { media, report }
+                            })
+                            .collect();
+                        self.scan_errors = errors;
+                        self.scan_cache_hits = cache_hits;
+                        self.scan_elapsed_ms = Some(elapsed_ms);
+                        self.entries_rev = self.entries_rev.wrapping_add(1);
+
+                        // Preserve active selection if still present, else select first file
+                        let still_exists = self
+                            .active_file_path
+                            .as_ref()
+                            .is_some_and(|p| self.entries.iter().any(|e| &e.media.path == p));
+                        if !still_exists {
+                            self.active_file_path =
+                                self.entries.first().map(|e| e.media.path.clone());
+                            self.reset_file_scoped_state();
+                        } else if previous_active.is_some() {
+                            if self.clip_in_text.trim().is_empty()
+                                && self.clip_out_text.trim().is_empty()
+                            {
+                                self.clip_in_ms = Some(0);
+                                self.clip_in_text = format_timecode(0);
+                                if let Some(dur) =
+                                    self.active_entry().and_then(|e| e.media.duration_ms)
+                                {
+                                    self.clip_out_ms = Some(dur);
+                                    self.clip_out_text = format_timecode(dur);
+                                }
+                            }
+                            // File content may have changed: refresh preview texture + subtitle doc
+                            self.preview_frame_tex = None;
+                            self.preview_tex_path = None;
+                            self.preview_tex_ms = 0;
+                            self.preview_requested_ms = None;
+                            self.preview_error = None;
+                            self.preview_error_ms = None;
+                        }
+                        // Force subtitle document reload after any rescan
+                        self.sync_doc = None;
+                        self.sync_doc_key = None;
+                        self.sync_doc_loading_key = None;
+                        self.sync_doc_failed_key = None;
+                        self.sync_doc_error = None;
+                        self.sync_near_key = None;
+                        self.sync_near_cues.clear();
+                        self.update_clip_output_suggestion();
+
+                        self.checked_paths
+                            .retain(|p| self.entries.iter().any(|e| &e.media.path == p));
+                        self.plans_dirty = true;
+                    }
+                }
+                BgEvent::RemuxFileProgress {
+                    index,
+                    total,
+                    file_name,
+                    fraction,
+                    stage,
+                } => {
+                    self.remux_progress_frac = fraction;
+                    self.remux_progress_text = format!("[{index}/{total}] {file_name} — {stage}");
+                }
+                BgEvent::RemuxFileOutcome(outcome) => {
+                    self.remux_outcomes.push(outcome);
+                }
+                BgEvent::RemuxFinished { cancelled } => {
+                    self.is_remuxing = false;
+                    self.remux_cancel = None;
+                    self.remux_progress_frac = if cancelled {
+                        self.remux_progress_frac
+                    } else {
+                        1.0
+                    };
+                    let ok = self.remux_outcomes.iter().filter(|o| o.succeeded).count();
+                    let fail = self
+                        .remux_outcomes
+                        .iter()
+                        .filter(|o| !o.succeeded && !o.cancelled)
+                        .count();
+                    self.remux_progress_text = if cancelled {
+                        format!("Cancelado ({ok} completados, originales intactos)")
+                    } else {
+                        format!("Lote finalizado: {ok} OK, {fail} errores")
+                    };
+                    self.toast_message = Some((self.remux_progress_text.clone(), fail > 0));
+                    if !cancelled && ok > 0 {
+                        self.maybe_trigger_jellyfin_after_batch();
+                    }
+                    // Re-scan current folder so UI immediately reflects updated tracks & DirectPlay badges!
+                    if let Some(dir) = self.current_folder.clone() {
+                        self.start_scan(dir);
+                    }
+                }
+                BgEvent::WaveformProgress {
+                    file_path,
+                    audio_stream_index,
+                    fraction,
+                } => {
+                    let current = self.sync_file_path.as_ref() == Some(&file_path)
+                        && self.sync_audio_stream_index == audio_stream_index
+                        && self.waveform_loading_key == Some((file_path, audio_stream_index));
+                    if current {
+                        self.waveform_progress = fraction.clamp(0.0, 1.0);
+                    }
+                }
+                BgEvent::WaveformLoaded {
+                    file_path,
+                    audio_stream_index,
+                    result,
+                } => {
+                    let key = (file_path.clone(), audio_stream_index);
+                    if self.waveform_loading_key.as_ref() == Some(&key) {
+                        self.waveform_loading_key = None;
+                        self.waveform_cancel = None;
+                        let is_current = self.sync_file_path.as_ref() == Some(&file_path)
+                            && self.sync_audio_stream_index == audio_stream_index;
+                        if is_current {
+                            match result {
+                                Ok(data) => {
+                                    self.waveform_lod = build_waveform_lod(&data.peaks);
+                                    self.waveform = Some(data);
+                                    self.waveform_key = Some(key);
+                                    self.waveform_progress = 1.0;
+                                    self.waveform_error = None;
+                                    self.waveform_failed_key = None;
+                                }
+                                Err(err) => {
+                                    if !err.contains("cancelada") {
+                                        self.waveform_error = Some(err);
+                                    }
+                                    self.waveform_failed_key = Some(key);
+                                }
+                            }
+                        }
+                    }
+                }
+                BgEvent::SyncDocLoaded {
+                    file_path,
+                    target_key,
+                    result,
+                } => {
+                    if self.sync_doc_loading_key.as_deref() == Some(target_key.as_str()) {
+                        self.sync_doc_loading_key = None;
+                        let is_current = self.sync_file_path.as_ref() == Some(&file_path)
+                            && self.sync_target_key().as_deref() == Some(target_key.as_str());
+                        if is_current {
+                            match result {
+                                Ok(doc) => {
+                                    self.sync_doc = Some(doc);
+                                    self.sync_doc_key = Some(target_key);
+                                    self.sync_doc_error = None;
+                                    self.sync_doc_failed_key = None;
+                                    self.sync_near_key = None;
+                                    self.sync_near_cues.clear();
+                                }
+                                Err(err) => {
+                                    self.sync_doc = None;
+                                    self.sync_doc_error = Some(err);
+                                    self.sync_doc_failed_key = Some(target_key);
+                                }
+                            }
+                        }
+                    }
+                }
+                BgEvent::AutoAlignDone { file_path, result } => {
+                    if self.sync_file_path.as_ref() == Some(&file_path) {
+                        self.sync_auto_running = false;
+                        match result {
+                            Ok(proposal) => {
+                                self.sync_auto_error = None;
+                                self.sync_auto_proposal = Some(proposal);
+                            }
+                            Err(err) => {
+                                self.sync_auto_proposal = None;
+                                self.sync_auto_error = Some(err.clone());
+                                self.toast_message =
+                                    Some((format!("Auto-alineación falló: {err}"), true));
+                            }
+                        }
+                    }
+                }
+                BgEvent::SyncApplied {
+                    file_path,
+                    target_key,
+                    internal,
+                    result,
+                } => {
+                    self.sync_apply_running = false;
+                    match result {
+                        Ok(res) => {
+                            let msg = format!("{} — {}", res.method, res.log);
+                            self.sync_last_result = Some((msg.clone(), false));
+                            self.toast_message = Some((msg, false));
+                            self.sync_offset_ms = 0;
+                            self.sync_auto_proposal = None;
+                            self.sync_doc = None;
+                            self.sync_doc_key = None;
+                            self.sync_doc_loading_key = None;
+                            self.sync_doc_failed_key = None;
+                            self.sync_doc_error = None;
+                            self.sync_near_key = None;
+                            self.sync_near_cues.clear();
+                            if internal && self.active_file_path.as_ref() == Some(&file_path) {
+                                if let Ok(cache) = MetadataCache::open_default() {
+                                    let _ = cache.invalidate(&file_path);
+                                }
+                                if let Some(dir) = self.current_folder.clone() {
+                                    self.start_scan(dir);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.sync_last_result = Some((err.clone(), true));
+                            self.toast_message = Some((
+                                format!("Error aplicando offset ({target_key}): {err}"),
+                                true,
+                            ));
+                        }
+                    }
+                }
+                BgEvent::PreviewFrameReady {
+                    request_id,
+                    file_path,
+                    result,
+                } => {
+                    if self.preview_in_flight && request_id == self.preview_request_id {
+                        self.preview_in_flight = false;
+                        self.preview_cancel = None;
+                        let is_current =
+                            self.show_preview && self.active_file_path.as_ref() == Some(&file_path);
+                        if is_current {
+                            match result {
+                                Ok(frame) => {
+                                    self.preview_frame = Some(frame);
+                                    self.preview_error = None;
+                                    self.preview_error_ms = None;
+                                }
+                                Err(err) => {
+                                    if !err.contains("cancelada") {
+                                        self.preview_error = Some(err);
+                                        self.preview_error_ms = self.preview_requested_ms;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                BgEvent::AudioPreviewDone(result) => {
+                    self.preview_audio_running = false;
+                    match result {
+                        Ok(()) => {
+                            self.preview_audio_msg =
+                                Some(("Reproducción de 3s finalizada.".to_string(), false));
+                        }
+                        Err(err) => {
+                            self.preview_audio_msg = Some((err, true));
+                        }
+                    }
+                }
+                BgEvent::ClipProgress { fraction, stage } => {
+                    if self.clip_exporting {
+                        self.clip_progress = fraction.clamp(0.0, 1.0);
+                        self.clip_stage = stage;
+                    }
+                }
+                BgEvent::ClipDone(outcome) => {
+                    self.clip_exporting = false;
+                    self.clip_cancel = None;
+                    self.clip_progress = if outcome.succeeded {
+                        1.0
+                    } else {
+                        self.clip_progress
+                    };
+                    let msg = if outcome.succeeded {
+                        format!(
+                            "Clip exportado: {} ({})",
+                            outcome.output_path.display(),
+                            muxdesk_core::format_bytes(outcome.size_bytes)
+                        )
+                    } else if outcome.cancelled {
+                        "Exportación de clip cancelada.".to_string()
+                    } else {
+                        outcome
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "Error exportando clip.".to_string())
+                    };
+                    self.toast_message = Some((msg, !outcome.succeeded && !outcome.cancelled));
+                    let succeeded = outcome.succeeded;
+                    self.clip_last_outcome = Some(outcome);
+                    if succeeded && let Some(dir) = self.current_folder.clone() {
+                        self.start_scan(dir);
+                    }
+                }
+                BgEvent::JellyfinDone { operation, result } => {
+                    self.jellyfin_busy = false;
+                    self.jellyfin_op_in_flight = None;
+                    match result {
+                        Ok(msg) => {
+                            self.jellyfin_status = Some((msg.clone(), false));
+                            if operation == JellyfinOperation::Refresh {
+                                self.toast_message = Some((msg, false));
+                            }
+                        }
+                        Err(err) => {
+                            self.jellyfin_status = Some((err.clone(), true));
+                            if operation == JellyfinOperation::Refresh {
+                                self.toast_message = Some((format!("Jellyfin: {err}"), true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        received_any
+    }
+}
+
+fn status_rank(status: CompatStatus) -> u8 {
+    match status {
+        CompatStatus::DirectPlay => 0,
+        CompatStatus::DirectStream => 1,
+        CompatStatus::Transcode => 2,
+    }
+}
+
+/// Build a small max-pool mipmap chain (2x, 4x, 8x…) over waveform peaks so
+/// the renderer can draw a zoomed-out multi-hour waveform by reading only a
+/// couple of bins per pixel column instead of scanning the whole peak array.
+fn max_pool_half(input: &[f32]) -> Vec<f32> {
+    input
+        .chunks(2)
+        .map(|pair| {
+            let second = pair.get(1).copied().unwrap_or(pair[0]);
+            pair[0].max(second)
+        })
+        .collect()
+}
+
+fn build_waveform_lod(peaks: &[f32]) -> Vec<Vec<f32>> {
+    let mut levels = Vec::new();
+    if peaks.len() < 4 {
+        return levels;
+    }
+    let mut current = max_pool_half(peaks);
+    while current.len() > 1 {
+        let next = max_pool_half(&current);
+        let progressed = next.len() < current.len();
+        levels.push(current);
+        if !progressed || next.len() <= 1 {
+            break;
+        }
+        current = next;
+    }
+    levels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveform_lod_preserves_max_and_shrinks() {
+        let mut peaks = vec![0.0_f32; 10_000];
+        peaks[7_777] = 1.0;
+        let levels = build_waveform_lod(&peaks);
+        assert!(levels.len() >= 5);
+        let mut prev = peaks.len();
+        for (idx, level) in levels.iter().enumerate() {
+            assert!(level.len() < prev, "level {idx} must shrink");
+            assert_eq!(level.iter().copied().fold(0.0_f32, f32::max), 1.0);
+            prev = level.len();
+        }
+        assert!(build_waveform_lod(&[0.5, 0.25]).is_empty());
+    }
+}

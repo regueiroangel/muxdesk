@@ -1,0 +1,684 @@
+use crate::tools::ToolAvailability;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Maximum total bitrate budget for the Discord preset (~9.2 MiB target, safely under 10 MB).
+const DISCORD_TARGET_BYTES: f64 = 9.2 * 1024.0 * 1024.0;
+const VAAPI_DEVICE: &str = "/dev/dri/renderD128";
+type ProgressCallback<'a> = &'a (dyn Fn(f32, &str) + Send + Sync);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipPreset {
+    /// Stream copy with no re-encoding (`-c copy`).
+    LosslessCopy,
+    /// H.264 + AAC MP4 auto-sized to stay safely under 10 MB.
+    Discord10Mb,
+    /// 1080x1920 vertical center-crop/scale H.264 + AAC MP4 with `+faststart`.
+    Shorts9x16,
+    /// Universal 8-bit yuv420p H.264 + AAC 2.0 MP4, VAAPI when available else libx264.
+    H264VaapiSafe,
+}
+
+impl ClipPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LosslessCopy => "Copia sin pérdida",
+            Self::Discord10Mb => "Discord (<10 MB)",
+            Self::Shorts9x16 => "Shorts 9:16",
+            Self::H264VaapiSafe => "H.264 compatible",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ClipRequest {
+    pub source_path: PathBuf,
+    pub output_path: PathBuf,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub preset: ClipPreset,
+    /// Optional selected audio stream (0-based among audio streams); defaults to the first.
+    pub audio_stream_index: Option<u32>,
+    /// Optional subtitle stream (0-based among subtitle streams) kept for lossless copy.
+    pub subtitle_stream_index: Option<u32>,
+    pub use_hw_if_available: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipOutcome {
+    pub output_path: PathBuf,
+    pub size_bytes: u64,
+    pub duration_ms: u64,
+    pub preset: ClipPreset,
+    pub command_preview: String,
+    pub succeeded: bool,
+    pub cancelled: bool,
+    pub log: String,
+    pub error: Option<String>,
+}
+
+/// Compute `(video_kbps, audio_kbps)` for the Discord 10 MB preset.
+pub fn discord_bitrates(duration_ms: u64) -> (u32, u32) {
+    let duration_secs = (duration_ms as f64 / 1000.0).max(0.5);
+    let target_total_kbps = ((DISCORD_TARGET_BYTES * 8.0) / duration_secs / 1000.0).floor();
+    let audio_kbps = if duration_ms > 180_000 { 64.0 } else { 96.0 };
+    let video_kbps = (target_total_kbps - audio_kbps).clamp(150.0, 8000.0);
+    (video_kbps.round() as u32, audio_kbps as u32)
+}
+
+/// Build ffmpeg arguments for a clip. If `prefer_vaapi` is true (and the preset supports it)
+/// a VAAPI encode pipeline is generated.
+pub fn build_clip_args(req: &ClipRequest, temp_output: &Path, prefer_vaapi: bool) -> Vec<String> {
+    let duration_ms = req.end_ms.saturating_sub(req.start_ms);
+    let start = format_seconds(req.start_ms);
+    let duration = format_seconds(duration_ms);
+    let audio_selector = req.audio_stream_index.map(|i| format!("0:a:{i}?"));
+
+    let mut args: Vec<String> = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "warning".to_string(),
+        "-nostdin".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        "-nostats".to_string(),
+        "-ss".to_string(),
+        start,
+    ];
+    if prefer_vaapi && req.preset == ClipPreset::H264VaapiSafe {
+        args.push("-vaapi_device".to_string());
+        args.push(VAAPI_DEVICE.to_string());
+    }
+    args.push("-i".to_string());
+    args.push(req.source_path.to_string_lossy().into_owned());
+    args.push("-t".to_string());
+    args.push(duration);
+
+    match req.preset {
+        ClipPreset::LosslessCopy => {
+            args.push("-map".to_string());
+            args.push("0:v?".to_string());
+            args.push("-map".to_string());
+            args.push(audio_selector.unwrap_or_else(|| "0:a?".to_string()));
+            if let Some(sub_idx) = req.subtitle_stream_index {
+                args.push("-map".to_string());
+                args.push(format!("0:s:{sub_idx}?"));
+            } else {
+                args.push("-map".to_string());
+                args.push("0:s?".to_string());
+            }
+            args.push("-c".to_string());
+            args.push("copy".to_string());
+            args.push("-avoid_negative_ts".to_string());
+            args.push("make_zero".to_string());
+            if is_mp4_output(temp_output) {
+                args.push("-movflags".to_string());
+                args.push("+faststart".to_string());
+            }
+        }
+        ClipPreset::Discord10Mb => {
+            let (vkbps, akbps) = discord_bitrates(duration_ms);
+            let audio = req.audio_stream_index.unwrap_or(0);
+            args.extend([
+                "-map".to_string(),
+                "0:v:0?".to_string(),
+                "-map".to_string(),
+                format!("0:a:{audio}?"),
+                "-vf".to_string(),
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-preset".to_string(),
+                "veryfast".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+                "-b:v".to_string(),
+                format!("{vkbps}k"),
+                "-maxrate".to_string(),
+                format!("{vkbps}k"),
+                "-bufsize".to_string(),
+                format!("{}k", vkbps.saturating_mul(2)),
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                format!("{akbps}k"),
+                "-ac".to_string(),
+                "2".to_string(),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+            ]);
+        }
+        ClipPreset::Shorts9x16 => {
+            let audio = req.audio_stream_index.unwrap_or(0);
+            args.extend([
+                "-map".to_string(),
+                "0:v:0?".to_string(),
+                "-map".to_string(),
+                format!("0:a:{audio}?"),
+                "-vf".to_string(),
+                "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920".to_string(),
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-preset".to_string(),
+                "veryfast".to_string(),
+                "-crf".to_string(),
+                "20".to_string(),
+                "-maxrate".to_string(),
+                "8000k".to_string(),
+                "-bufsize".to_string(),
+                "16000k".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                "160k".to_string(),
+                "-ac".to_string(),
+                "2".to_string(),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+            ]);
+        }
+        ClipPreset::H264VaapiSafe => {
+            let audio = req.audio_stream_index.unwrap_or(0);
+            args.push("-map".to_string());
+            args.push("0:v:0?".to_string());
+            args.push("-map".to_string());
+            args.push(format!("0:a:{audio}?"));
+            if prefer_vaapi {
+                args.extend([
+                    "-vf".to_string(),
+                    "format=nv12,hwupload".to_string(),
+                    "-c:v".to_string(),
+                    "h264_vaapi".to_string(),
+                    "-qp".to_string(),
+                    "20".to_string(),
+                ]);
+            } else {
+                args.extend([
+                    "-c:v".to_string(),
+                    "libx264".to_string(),
+                    "-preset".to_string(),
+                    "veryfast".to_string(),
+                    "-crf".to_string(),
+                    "20".to_string(),
+                    "-profile:v".to_string(),
+                    "high".to_string(),
+                    "-level".to_string(),
+                    "4.1".to_string(),
+                    "-pix_fmt".to_string(),
+                    "yuv420p".to_string(),
+                ]);
+            }
+            args.extend([
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                "160k".to_string(),
+                "-ac".to_string(),
+                "2".to_string(),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+            ]);
+        }
+    }
+    args.push(temp_output.to_string_lossy().into_owned());
+    args
+}
+
+/// Export a clip to `req.output_path`.
+///
+/// Writes to a temporary file alongside the destination and atomically renames it on success.
+/// Supports cancellation through `cancel` and streams progress through `on_progress`
+/// as `(fraction, status_text)`.
+pub fn export_clip(
+    req: &ClipRequest,
+    tools: &ToolAvailability,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<ProgressCallback<'_>>,
+) -> ClipOutcome {
+    let duration_ms = req.end_ms.saturating_sub(req.start_ms);
+    let fail = |command_preview: String, log: String, error: String, cancelled: bool| ClipOutcome {
+        output_path: req.output_path.clone(),
+        size_bytes: 0,
+        duration_ms,
+        preset: req.preset,
+        command_preview,
+        succeeded: false,
+        cancelled,
+        log,
+        error: Some(error),
+    };
+
+    if req.end_ms <= req.start_ms {
+        return fail(
+            String::new(),
+            String::new(),
+            "El rango del clip es inválido: end_ms debe ser mayor que start_ms.".to_string(),
+            false,
+        );
+    }
+    if !tools.ffmpeg.available {
+        return fail(
+            String::new(),
+            String::new(),
+            "ffmpeg no está disponible en el sistema.".to_string(),
+            false,
+        );
+    }
+    if !req.source_path.is_file() {
+        return fail(
+            String::new(),
+            String::new(),
+            format!(
+                "el vídeo de origen no existe: {}",
+                req.source_path.display()
+            ),
+            false,
+        );
+    }
+    if let Some(parent) = req.output_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        return fail(
+            String::new(),
+            String::new(),
+            format!(
+                "no se pudo crear el directorio destino {}: {e}",
+                parent.display()
+            ),
+            false,
+        );
+    }
+    if is_cancelled(cancel) {
+        return fail(
+            String::new(),
+            String::new(),
+            "Operación cancelada por el usuario.".to_string(),
+            true,
+        );
+    }
+
+    let ffmpeg = tools
+        .ffmpeg
+        .path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let temp_output = build_clip_temp_path(&req.output_path);
+
+    let vaapi_requested = req.preset == ClipPreset::H264VaapiSafe
+        && req.use_hw_if_available
+        && Path::new(VAAPI_DEVICE).exists();
+
+    let first_use_vaapi = vaapi_requested;
+    let mut args = build_clip_args(req, &temp_output, first_use_vaapi);
+    let mut command_preview = format!("{} {}", ffmpeg.display(), shell_preview(&args));
+
+    if let Some(cb) = on_progress {
+        cb(0.0, &format!("Exportando clip ({})...", req.preset.label()));
+    }
+
+    let mut result = run_ffmpeg(
+        &ffmpeg,
+        &args,
+        cancel,
+        on_progress,
+        duration_ms,
+        &temp_output,
+    );
+
+    // Automatic one-time libx264 fallback if the VAAPI pipeline fails at runtime.
+    if first_use_vaapi && !result.cancelled && !result.succeeded {
+        let _ = fs::remove_file(&temp_output);
+        if is_cancelled(cancel) {
+            return fail(
+                command_preview,
+                result.log,
+                "Operación cancelada por el usuario.".to_string(),
+                true,
+            );
+        }
+        args = build_clip_args(req, &temp_output, false);
+        command_preview = format!("{} {}", ffmpeg.display(), shell_preview(&args));
+        result = run_ffmpeg(
+            &ffmpeg,
+            &args,
+            cancel,
+            on_progress,
+            duration_ms,
+            &temp_output,
+        );
+    }
+
+    if result.cancelled {
+        let _ = fs::remove_file(&temp_output);
+        return fail(
+            command_preview,
+            result.log,
+            "Operación cancelada por el usuario.".to_string(),
+            true,
+        );
+    }
+
+    if !result.succeeded {
+        let _ = fs::remove_file(&temp_output);
+        let detail = result.log.lines().last().unwrap_or("").trim().to_string();
+        let message = if detail.is_empty() {
+            format!(
+                "ffmpeg falló al exportar el clip (exit={:?}).",
+                result.exit_code
+            )
+        } else {
+            format!("ffmpeg falló al exportar el clip: {detail}")
+        };
+        return fail(command_preview, result.log, message, false);
+    }
+
+    // Validate that a non-empty output was actually produced.
+    match fs::metadata(&temp_output) {
+        Ok(meta) if meta.len() > 0 => {}
+        Ok(_) => {
+            let _ = fs::remove_file(&temp_output);
+            return fail(
+                command_preview,
+                result.log,
+                "El archivo de clip generado está vacío (0 bytes).".to_string(),
+                false,
+            );
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&temp_output);
+            return fail(
+                command_preview,
+                result.log,
+                format!("No se encontró el archivo temporal generado: {e}"),
+                false,
+            );
+        }
+    }
+
+    if is_cancelled(cancel) {
+        let _ = fs::remove_file(&temp_output);
+        return fail(
+            command_preview,
+            result.log,
+            "Operación cancelada por el usuario.".to_string(),
+            true,
+        );
+    }
+
+    // Atomic rename within the same directory.
+    if let Err(e) = fs::rename(&temp_output, &req.output_path) {
+        // Fall back to replacing an existing destination explicitly only if needed.
+        if req.output_path.exists() {
+            let _ = fs::remove_file(&req.output_path);
+            if let Err(e2) = fs::rename(&temp_output, &req.output_path) {
+                let _ = fs::remove_file(&temp_output);
+                return fail(
+                    command_preview,
+                    result.log,
+                    format!("No se pudo mover el clip al destino final: {e2}"),
+                    false,
+                );
+            }
+        } else {
+            let _ = fs::remove_file(&temp_output);
+            return fail(
+                command_preview,
+                result.log,
+                format!("No se pudo mover el clip al destino final: {e}"),
+                false,
+            );
+        }
+    }
+
+    let size_bytes = fs::metadata(&req.output_path).map(|m| m.len()).unwrap_or(0);
+
+    if let Some(cb) = on_progress {
+        cb(1.0, "Clip exportado");
+    }
+
+    ClipOutcome {
+        output_path: req.output_path.clone(),
+        size_bytes,
+        duration_ms,
+        preset: req.preset,
+        command_preview,
+        succeeded: true,
+        cancelled: false,
+        log: result.log,
+        error: None,
+    }
+}
+
+struct RunResult {
+    succeeded: bool,
+    cancelled: bool,
+    exit_code: Option<i32>,
+    log: String,
+}
+
+fn run_ffmpeg(
+    ffmpeg: &Path,
+    args: &[String],
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<ProgressCallback<'_>>,
+    duration_ms: u64,
+    _temp_output: &Path,
+) -> RunResult {
+    let mut child = match Command::new(ffmpeg)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return RunResult {
+                succeeded: false,
+                cancelled: false,
+                exit_code: None,
+                log: format!("No se pudo lanzar {}: {e}", ffmpeg.display()),
+            };
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(stream) = stderr {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+        }
+        buf
+    });
+
+    let duration_us = duration_ms.saturating_mul(1000).max(1);
+    let mut stdout_log = String::new();
+    let mut cancelled = false;
+
+    if let Some(stream) = stdout {
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            if is_cancelled(cancel) {
+                cancelled = true;
+                let _ = child.kill();
+                break;
+            }
+            if let Some(val) = line.strip_prefix("out_time_us=")
+                && let Ok(us) = val.trim().parse::<u64>()
+            {
+                let frac = (us as f32 / duration_us as f32).clamp(0.0, 0.99);
+                if let Some(cb) = on_progress {
+                    cb(
+                        frac,
+                        &format!("Exportando {}%", (frac * 100.0).round() as u32),
+                    );
+                }
+            } else if !is_progress_key(&line) {
+                stdout_log.push_str(&line);
+                stdout_log.push('\n');
+            }
+        }
+    }
+
+    let status = child.wait();
+    let stderr_log = stderr_handle.join().unwrap_or_default();
+    let full_log = format!("{stdout_log}{stderr_log}").trim().to_string();
+
+    if cancelled || is_cancelled(cancel) {
+        return RunResult {
+            succeeded: false,
+            cancelled: true,
+            exit_code: status.ok().and_then(|s| s.code()),
+            log: full_log,
+        };
+    }
+
+    let exit_code = status.as_ref().ok().and_then(|s| s.code());
+    RunResult {
+        succeeded: status.map(|s| s.success()).unwrap_or(false),
+        cancelled: false,
+        exit_code,
+        log: full_log,
+    }
+}
+
+fn is_progress_key(line: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "frame=",
+        "fps=",
+        "stream_",
+        "bitrate=",
+        "total_size=",
+        "out_time",
+        "dup_frames=",
+        "drop_frames=",
+        "speed=",
+        "progress=",
+    ];
+    KEYS.iter().any(|k| line.starts_with(k))
+}
+
+fn build_clip_temp_path(output_path: &Path) -> PathBuf {
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = output_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "clip".to_string());
+    let ext = output_path
+        .extension()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "mp4".to_string());
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(".{stem}.muxdesk.clip.tmp.{pid}.{nanos}.{ext}"))
+}
+
+fn is_mp4_output(path: &Path) -> bool {
+    path.extension()
+        .map(|e| {
+            let e = e.to_string_lossy().to_ascii_lowercase();
+            e == "mp4" || e == "m4v" || e == "mov"
+        })
+        .unwrap_or(true)
+}
+
+fn format_seconds(ms: u64) -> String {
+    format!("{}.{:03}", ms / 1000, ms % 1000)
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn shell_preview(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.contains(' ') || a.contains('\'') || a.contains('"') {
+                format!("{a:?}")
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discord_bitrate_fits_budget() {
+        for duration_ms in [5_000u64, 30_000, 60_000, 120_000, 240_000] {
+            let (v, a) = discord_bitrates(duration_ms);
+            let total_kbps = (v + a) as f64;
+            let estimated_bytes = total_kbps * 1000.0 / 8.0 * (duration_ms as f64 / 1000.0);
+            assert!(
+                estimated_bytes < 9.8 * 1024.0 * 1024.0,
+                "duration {duration_ms}ms estimated {estimated_bytes}"
+            );
+            assert!((150..=8000).contains(&v));
+        }
+    }
+
+    #[test]
+    fn lossless_clip_uses_copy() {
+        let req = ClipRequest {
+            source_path: PathBuf::from("/tmp/in.mkv"),
+            output_path: PathBuf::from("/tmp/out.mkv"),
+            start_ms: 1000,
+            end_ms: 5000,
+            preset: ClipPreset::LosslessCopy,
+            audio_stream_index: Some(1),
+            subtitle_stream_index: Some(0),
+            use_hw_if_available: false,
+        };
+        let args = build_clip_args(&req, Path::new("/tmp/tmp.mkv"), false);
+        let joined = args.join(" ");
+        assert!(joined.contains("-c copy"));
+        assert!(joined.contains("-map 0:a:1?"));
+        assert!(joined.contains("-map 0:s:0?"));
+        assert!(joined.contains("-ss 1.000"));
+        assert!(joined.contains("-t 4.000"));
+    }
+
+    #[test]
+    fn vaapi_fallback_selects_libx264() {
+        let req = ClipRequest {
+            source_path: PathBuf::from("/tmp/in.mkv"),
+            output_path: PathBuf::from("/tmp/out.mp4"),
+            start_ms: 0,
+            end_ms: 2000,
+            preset: ClipPreset::H264VaapiSafe,
+            audio_stream_index: None,
+            subtitle_stream_index: None,
+            use_hw_if_available: true,
+        };
+        let vaapi = build_clip_args(&req, Path::new("/tmp/tmp.mp4"), true).join(" ");
+        assert!(vaapi.contains("h264_vaapi"));
+        assert!(vaapi.contains("-vaapi_device /dev/dri/renderD128"));
+        let software = build_clip_args(&req, Path::new("/tmp/tmp.mp4"), false).join(" ");
+        assert!(software.contains("libx264"));
+        assert!(!software.contains("h264_vaapi"));
+        assert!(software.contains("-movflags +faststart"));
+    }
+}

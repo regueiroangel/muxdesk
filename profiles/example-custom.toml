@@ -1,0 +1,18 @@
+# Ejemplo de perfil DirectPlay X-Ray personalizado para muxdesk
+# Custom DirectPlay X-Ray profile example for muxdesk
+
+id = "homelab_h264_vaapi"
+name = "Homelab H.264 VAAPI (Custom)"
+description = "Servidor con GPU integrada antigua: solo H.264 8-bit por hardware, sin burn-in de subtítulos bitmap."
+
+containers = ["mkv", "mp4", "m4v", "webm"]
+video_codecs = ["h264", "mpeg4", "vp8"]
+max_video_bit_depth = 8
+allow_hdr = false
+
+audio_codecs = ["aac", "ac3", "eac3", "opus", "mp3", "flac", "vorbis"]
+max_audio_channels = 6
+
+# Subtítulos de texto directos; bitmap (pgs, vobsub) fuerzan burn-in por CPU
+subtitle_codecs = ["subrip", "ass", "ssa", "webvtt", "mov_text"]
+bitmap_subtitle_forces_transcode = true

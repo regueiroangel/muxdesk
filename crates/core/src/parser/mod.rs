@@ -1,0 +1,279 @@
+pub mod ebml;
+pub mod mp4;
+
+use crate::model::{
+    AudioTrack, ContainerKind, MediaFile, ParserSource, SubtitleTrack, TrackFlags, VideoTrack,
+    is_bitmap_subtitle_codec, normalize_language,
+};
+use serde::Deserialize;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::UNIX_EPOCH;
+
+/// Inspect a single media file using native pure-Rust container parsers (MKV/WebM/MP4/MOV),
+/// falling back to `ffprobe` ONLY if native parsing is unsupported or fails and `allow_ffprobe_fallback` is true.
+pub fn inspect_media_file(path: &Path, allow_ffprobe_fallback: bool) -> Result<MediaFile, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    let size_bytes = meta.len();
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let native_result = match ext.as_str() {
+        "mkv" | "mka" | "mks" | "webm" => Some(ebml::parse_ebml(path, size_bytes, mtime_secs)),
+        "mp4" | "m4v" | "mov" | "m4a" => Some(mp4::parse_mp4(path, size_bytes, mtime_secs)),
+        _ => None,
+    };
+
+    match native_result {
+        Some(Ok(media)) => Ok(media),
+        Some(Err(native_err)) => {
+            if allow_ffprobe_fallback
+                && let Ok(mut probed) = probe_with_ffprobe(path, size_bytes, mtime_secs)
+            {
+                probed.parse_warning = Some(format!("Native parser fallback: {native_err}"));
+                return Ok(probed);
+            }
+            Err(native_err)
+        }
+        None => {
+            if allow_ffprobe_fallback {
+                probe_with_ffprobe(path, size_bytes, mtime_secs)
+            } else {
+                Err(format!(
+                    "Unsupported container '.{ext}' without ffprobe fallback"
+                ))
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeFormat {
+    duration: Option<String>,
+    #[serde(default)]
+    tags: std::collections::HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeStream {
+    index: u32,
+    codec_type: Option<String>,
+    codec_name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    channels: Option<u8>,
+    sample_rate: Option<String>,
+    bits_per_raw_sample: Option<String>,
+    pix_fmt: Option<String>,
+    color_transfer: Option<String>,
+    #[serde(default)]
+    disposition: FfprobeDisposition,
+    #[serde(default)]
+    tags: std::collections::HashMap<String, String>,
+}
+
+#[derive(Default, Deserialize)]
+struct FfprobeDisposition {
+    #[serde(default)]
+    default: i32,
+    #[serde(default)]
+    forced: i32,
+    #[serde(default)]
+    comment: i32,
+    #[serde(default)]
+    hearing_impaired: i32,
+}
+
+pub fn probe_with_ffprobe(
+    path: &Path,
+    size_bytes: u64,
+    mtime_secs: i64,
+) -> Result<MediaFile, String> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed to run ffprobe: {e}"))?;
+
+    if !output.status.success() {
+        return Err(format!("ffprobe exited with status {}", output.status));
+    }
+
+    let parsed: FfprobeOutput =
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("invalid ffprobe JSON: {e}"))?;
+
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let container = ContainerKind::from_extension(ext);
+    let duration_ms = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.duration.as_deref())
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|secs| (secs * 1000.0).round() as u64);
+    let title = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.tags.get("title").cloned());
+
+    let mut video_tracks = Vec::new();
+    let mut audio_tracks = Vec::new();
+    let mut subtitle_tracks = Vec::new();
+
+    for st in parsed.streams {
+        let codec_raw = st
+            .codec_name
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        let codec = normalize_ffprobe_codec(&codec_raw);
+        let lang_raw = st
+            .tags
+            .get("language")
+            .or_else(|| st.tags.get("LANGUAGE"))
+            .map(String::as_str)
+            .unwrap_or("und");
+        let language = normalize_language(lang_raw);
+        let track_title = st
+            .tags
+            .get("title")
+            .or_else(|| st.tags.get("TITLE"))
+            .cloned()
+            .filter(|s| !s.is_empty());
+        let flags = TrackFlags {
+            default: st.disposition.default != 0,
+            forced: st.disposition.forced != 0,
+            enabled: true,
+            commentary: st.disposition.comment != 0,
+            hearing_impaired: st.disposition.hearing_impaired != 0,
+        };
+
+        match st.codec_type.as_deref() {
+            Some("video") => {
+                let bit_depth = st
+                    .bits_per_raw_sample
+                    .as_deref()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .or_else(|| infer_bit_depth_from_pix_fmt(st.pix_fmt.as_deref()));
+                let hdr = matches!(
+                    st.color_transfer.as_deref(),
+                    Some("smpte2084" | "arib-std-b67")
+                );
+                let stream_index = video_tracks.len() as u32;
+                video_tracks.push(VideoTrack {
+                    track_index: st.index,
+                    stream_index,
+                    track_number: st.index + 1,
+                    codec,
+                    codec_raw,
+                    width: st.width,
+                    height: st.height,
+                    bit_depth,
+                    hdr,
+                    fps: None,
+                    language,
+                    title: track_title,
+                    flags,
+                });
+            }
+            Some("audio") => {
+                let stream_index = audio_tracks.len() as u32;
+                audio_tracks.push(AudioTrack {
+                    track_index: st.index,
+                    stream_index,
+                    track_number: st.index + 1,
+                    codec,
+                    codec_raw,
+                    channels: st.channels,
+                    sample_rate: st.sample_rate.as_deref().and_then(|s| s.parse().ok()),
+                    bit_depth: None,
+                    language,
+                    title: track_title,
+                    flags,
+                });
+            }
+            Some("subtitle") => {
+                let is_bitmap = is_bitmap_subtitle_codec(&codec);
+                let stream_index = subtitle_tracks.len() as u32;
+                subtitle_tracks.push(SubtitleTrack {
+                    track_index: st.index,
+                    stream_index,
+                    track_number: st.index + 1,
+                    codec,
+                    codec_raw,
+                    is_bitmap,
+                    language,
+                    title: track_title,
+                    flags,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    Ok(MediaFile {
+        path: path.to_path_buf(),
+        file_name,
+        size_bytes,
+        mtime_secs,
+        container,
+        duration_ms,
+        title,
+        video_tracks,
+        audio_tracks,
+        subtitle_tracks,
+        attachments: Vec::new(),
+        external_subtitles: Vec::new(),
+        parser_source: ParserSource::FfprobeFallback,
+        parse_warning: None,
+    })
+}
+
+fn normalize_ffprobe_codec(raw: &str) -> String {
+    match raw.to_ascii_lowercase().as_str() {
+        "hdmv_pgs_subtitle" => "pgs".to_string(),
+        "dvd_subtitle" => "vobsub".to_string(),
+        "dvb_subtitle" => "dvbsub".to_string(),
+        "srt" => "subrip".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn infer_bit_depth_from_pix_fmt(pix_fmt: Option<&str>) -> Option<u8> {
+    let pf = pix_fmt?;
+    if pf.contains("12le") || pf.contains("12be") || pf.contains("p12") {
+        Some(12)
+    } else if pf.contains("10le") || pf.contains("10be") || pf.contains("p10") {
+        Some(10)
+    } else {
+        Some(8)
+    }
+}
