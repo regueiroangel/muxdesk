@@ -32,6 +32,7 @@ impl Drop for TempDir {
 
 fn run_cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_muxdesk"))
+        .env("MUXDESK_LANG", "es")
         .args(args)
         .output()
         .expect("spawn muxdesk binary")
@@ -186,7 +187,7 @@ fn cli_apply_requires_confirmation_without_yes() {
         "help must document --yes: {help_out}"
     );
     assert!(
-        help_out.contains("Elimina permanentemente"),
+        help_out.contains("Delete the originals for good"),
         "help must document --no-backup as permanent deletion: {help_out}"
     );
 
@@ -286,4 +287,134 @@ fn cli_errors_return_nonzero_exit_codes() {
         !out_path.exists(),
         "failed clip must not leave an output file"
     );
+}
+
+#[test]
+fn apply_from_options_then_undo_gives_back_the_same_bytes() {
+    let tmp = TempDir::new("undo");
+    let folder = tmp.path().join("Season 1");
+    fs::create_dir_all(&folder).expect("create season");
+    let video = generate_sample_mp4(&folder, "Show - S01E01.mp4");
+    let original = fs::read(&video).expect("read original");
+    let root = tmp.path().to_str().unwrap();
+
+    let none = run_cli(&["--lang", "en", "undo", root]);
+    assert!(none.status.success(), "{}", stderr_of(&none));
+    assert!(stdout_of(&none).contains("No muxdesk backups"));
+
+    let applied = run_cli(&[
+        "apply",
+        root,
+        "--relabel",
+        "und=English",
+        "--yes",
+        "--lang",
+        "en",
+    ]);
+    assert!(applied.status.success(), "{}", stderr_of(&applied));
+    assert!(stdout_of(&applied).contains("Result: 1 applied, 0 failed."));
+    assert_ne!(fs::read(&video).expect("read cleaned"), original);
+
+    // Without a terminal nobody can answer, so nothing is restored.
+    let refused = run_cli(&["--lang", "en", "undo", root]);
+    assert!(!refused.status.success());
+    assert!(stderr_of(&refused).contains("--yes"));
+    assert_ne!(fs::read(&video).expect("read refused"), original);
+
+    let undone = run_cli(&["undo", root, "--yes"]);
+    assert!(undone.status.success(), "{}", stderr_of(&undone));
+    assert_eq!(fs::read(&video).expect("read restored"), original);
+    assert_eq!(fs::read_dir(&folder).expect("list").count(), 1);
+}
+
+#[test]
+fn repeating_the_same_batch_changes_nothing() {
+    for name in ["Show - S01E01.mkv", "Show - S01E01.mp4"] {
+        let tmp = TempDir::new("repeat");
+        let video = generate_sample_mp4(tmp.path(), name);
+        fs::write(
+            tmp.path().join("Show - S01E01.en.srt"),
+            "1\n00:00:00,200 --> 00:00:01,000\nHi\n",
+        )
+        .expect("write subtitle");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&video, fs::Permissions::from_mode(0o640)).expect("chmod");
+        }
+        let apply = || {
+            let out = run_cli(&[
+                "apply",
+                tmp.path().to_str().unwrap(),
+                "--embed-subs",
+                "--drop-image-subs",
+                "--relabel",
+                "und=en",
+                "--default-audio",
+                "en",
+                "--default-subs",
+                "en",
+                "--yes",
+                "--lang",
+                "en",
+            ]);
+            assert!(out.status.success(), "{name}: {}", stderr_of(&out));
+            stdout_of(&out)
+        };
+        assert!(apply().contains("1 applied"), "{name}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&video).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o777, 0o640, "{name}");
+        }
+        let cleaned = fs::read(&video).expect("read cleaned");
+        let again = apply();
+        assert!(again.contains("No changes to apply."), "{name}: {again}");
+        assert_eq!(fs::read(&video).expect("read again"), cleaned, "{name}");
+        assert!(!tmp.path().join(format!("{name}.bak.1")).exists(), "{name}");
+    }
+}
+
+#[test]
+fn default_and_forced_marks_survive_in_mp4_and_mkv() {
+    for ext in ["mp4", "mkv"] {
+        let tmp = TempDir::new("marks");
+        let sample = generate_sample_mp4(tmp.path(), "sample.mp4");
+        let folder = tmp.path().join("library");
+        fs::create_dir_all(&folder).expect("create library");
+        let video = folder.join(format!("Show - S01E01.{ext}"));
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(&sample)
+            .args("-map 0:v -map 0:a -map 0:a -c copy".split(' '))
+            .args(["-metadata:s:a:0", "language=eng"])
+            .args(["-metadata:s:a:1", "language=spa"])
+            .args(["-disposition:a:0", "default", "-disposition:a:1", "0"])
+            .arg(&video)
+            .status()
+            .expect("spawn ffmpeg");
+        assert!(status.success());
+        let cue = "1\n00:00:00,200 --> 00:00:01,000\nHi\n";
+        fs::write(folder.join("Show - S01E01.en.srt"), cue).expect("write subtitle");
+        fs::write(folder.join("Show - S01E01.es.forced.srt"), cue).expect("write forced");
+
+        let root = folder.to_str().unwrap();
+        let args = ["apply", root, "--embed-subs", "--default-audio", "es"];
+        let out = run_cli(&[&args[..], &["--yes", "--lang", "en"]].concat());
+        assert!(out.status.success(), "{ext}: {}", stderr_of(&out));
+
+        let scan = run_cli(&["scan", root, "--json", "--no-cache"]);
+        let files: serde_json::Value = serde_json::from_str(&stdout_of(&scan)).expect("json");
+        let audio = files[0]["audio_tracks"].as_array().expect("audio");
+        let default_of = |lang: &str| {
+            let track = audio.iter().find(|t| t["language"] == lang).expect("track");
+            track["flags"]["default"].as_bool().unwrap()
+        };
+        assert!(default_of("spa") && !default_of("eng"), "{ext}: {audio:?}");
+        assert_eq!(files[0]["subtitle_tracks"].as_array().unwrap().len(), 2);
+
+        let again = run_cli(&[&args[..], &["--yes", "--lang", "en"]].concat());
+        assert!(stdout_of(&again).contains("No changes to apply."), "{ext}");
+    }
 }

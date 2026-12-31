@@ -2,6 +2,7 @@ use crate::state::AppState;
 use crate::ui::{count_of, muted_note};
 use eframe::egui::{self, RichText};
 use muxdesk_core::{DiffKind, FilePlan, language_name, normalize_language};
+use muxdesk_core::{tr, ts};
 use std::collections::{BTreeMap, BTreeSet};
 use tokito_ui::Tokens;
 use tokito_ui::components::{
@@ -113,7 +114,7 @@ fn language_checklist(
     );
     ui.add_space(2.0);
     if items.is_empty() {
-        muted_note(ui, t, "Ninguno");
+        muted_note(ui, t, ts!("Ninguno", "None"));
     }
     for (lang, count, kept) in items {
         let mut checked = *kept;
@@ -121,7 +122,11 @@ fn language_checklist(
         let label = if *count == total {
             language_name(lang)
         } else {
-            format!("{} ({count} de {total})", language_name(lang))
+            tr!(
+                "{} ({count} de {total})",
+                "{} ({count} of {total})",
+                language_name(lang)
+            )
         };
         if tokito_ui::components::checkbox(ui, t, &mut checked, &label, None).changed() {
             toggled = Some((lang.clone(), checked));
@@ -169,10 +174,10 @@ fn language_select(
         .collect();
     let resp = Select::new(id, &mut selected)
         .label(label)
-        .placeholder("Sin preferencia")
+        .placeholder(ts!("Sin preferencia", "No preference"))
         .width(width)
         .show(ui, t, |s| {
-            let _ = s.option(String::new(), "Sin preferencia");
+            let _ = s.option(String::new(), ts!("Sin preferencia", "No preference"));
             for (code, text) in &labels {
                 let _ = s.option(code.clone(), text);
             }
@@ -195,12 +200,12 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
     // Confirmation when applying without backups would permanently delete originals.
     if state.pending_apply_without_backup {
         let mut open = state.pending_apply_without_backup;
-        let out = AlertDialog::new("confirm_no_backup", "¿Aplicar sin copia de seguridad?")
+        let out = AlertDialog::new("confirm_no_backup", ts!("¿Aplicar sin copia de seguridad?", "Apply without a backup?"))
             .description(
-                "Los archivos originales se eliminarán permanentemente. Esta acción no se puede deshacer.",
+                ts!("Los archivos originales se eliminarán permanentemente. Esta acción no se puede deshacer.", "The original files will be deleted permanently. This cannot be undone."),
             )
-            .action("Aplicar y borrar originales", ActionTone::Destructive)
-            .cancel("Cancelar")
+            .action(ts!("Aplicar y borrar originales", "Apply and delete originals"), ActionTone::Destructive)
+            .cancel(ts!("Cancelar", "Cancel"))
             .open(&mut open)
             .show(ui.ctx(), &t);
         state.pending_apply_without_backup = open;
@@ -268,7 +273,7 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                 if let Some((lang, keep)) = language_checklist(
                     &mut columns[0],
                     &t,
-                    "Audio que se queda",
+                    ts!("Audio que se queda", "Audio to keep"),
                     &audio_items,
                     total,
                 ) {
@@ -278,7 +283,7 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                 if let Some((lang, keep)) = language_checklist(
                     &mut columns[1],
                     &t,
-                    "Subtítulos que se quedan",
+                    ts!("Subtítulos que se quedan", "Subtitles to keep"),
                     &sub_items,
                     total,
                 ) {
@@ -294,7 +299,7 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                         &mut columns[0],
                         &t,
                         "batch_default_audio",
-                        "Audio por defecto",
+                        ts!("Audio por defecto", "Default audio"),
                         &mut state.rule_draft.default_audio_lang,
                         &audio_defaults,
                     ) {
@@ -304,7 +309,7 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                         &mut columns[1],
                         &t,
                         "batch_default_sub",
-                        "Subtítulos por defecto",
+                        ts!("Subtítulos por defecto", "Default subtitles"),
                         &mut state.rule_draft.default_sub_lang,
                         &sub_defaults,
                     ) {
@@ -316,7 +321,7 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                     ui,
                     &t,
                     "batch_default_audio",
-                    "Audio por defecto",
+                    ts!("Audio por defecto", "Default audio"),
                     &mut state.rule_draft.default_audio_lang,
                     &audio_defaults,
                 ) {
@@ -327,7 +332,7 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                     ui,
                     &t,
                     "batch_default_sub",
-                    "Subtítulos por defecto",
+                    ts!("Subtítulos por defecto", "Default subtitles"),
                     &mut state.rule_draft.default_sub_lang,
                     &sub_defaults,
                 ) {
@@ -340,7 +345,10 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                 ui,
                 &t,
                 &mut state.rule_draft.attach_external_subs,
-                "Meter en el vídeo los .srt y .ass que coincidan",
+                ts!(
+                    "Meter en el vídeo los .srt y .ass que coincidan",
+                    "Embed matching .srt and .ass files"
+                ),
                 None,
             )
             .changed()
@@ -349,13 +357,19 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
             }
 
             ui.add_space(4.0);
-            let _ =
-                Collapsible::new(ui, "batch_advanced").show(ui, &t, "Opciones avanzadas", |ui| {
+            let _ = Collapsible::new(ui, "batch_advanced").show(
+                ui,
+                &t,
+                ts!("Opciones avanzadas", "Advanced options"),
+                |ui| {
                     if tokito_ui::components::checkbox(
                         ui,
                         &t,
                         &mut state.rule_draft.drop_bitmap_subs,
-                        "Quitar subtítulos de imagen (PGS, VobSub)",
+                        ts!(
+                            "Quitar subtítulos de imagen (PGS, VobSub)",
+                            "Remove image subtitles (PGS, VobSub)"
+                        ),
                         None,
                     )
                     .changed()
@@ -366,7 +380,10 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                         ui,
                         &t,
                         &mut state.rule_draft.clear_other_defaults,
-                        "Dejar una sola pista por defecto",
+                        ts!(
+                            "Dejar una sola pista por defecto",
+                            "Keep a single default track"
+                        ),
                         None,
                     )
                     .changed()
@@ -377,8 +394,14 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                         ui,
                         &t,
                         &mut state.rule_draft.keep_backup,
-                        "Guardar copia de seguridad (.bak)",
-                        Some("Permite deshacer el lote después de aplicarlo."),
+                        ts!(
+                            "Guardar copia de seguridad (.bak)",
+                            "Keep a backup copy (.bak)"
+                        ),
+                        Some(ts!(
+                            "Permite deshacer el lote después de aplicarlo.",
+                            "Lets you undo the batch after applying it."
+                        )),
                     )
                     .changed()
                     {
@@ -387,7 +410,7 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
 
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Renombrar idioma")
+                        RichText::new(ts!("Renombrar idioma", "Rename language"))
                             .size(t.typography.small)
                             .color(t.colors.subtle_foreground),
                     );
@@ -398,7 +421,7 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                             &mut columns[0],
                             &t,
                             "batch_remap_from",
-                            "Desde",
+                            ts!("Desde", "From"),
                             &mut state.rule_draft.remap_from,
                             "und",
                             col_w,
@@ -411,7 +434,7 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                             &mut columns[1],
                             &t,
                             "batch_remap_to",
-                            "Hacia",
+                            ts!("Hacia", "To"),
                             &mut state.rule_draft.remap_to,
                             "spa",
                             col_w,
@@ -428,7 +451,7 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                         ui,
                         &t,
                         "batch_audio_order",
-                        "Orden de audio",
+                        ts!("Orden de audio", "Audio order"),
                         &mut state.rule_draft.audio_order_csv,
                         "eng, spa",
                         full_w,
@@ -442,7 +465,7 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                         ui,
                         &t,
                         "batch_sub_order",
-                        "Orden de subtítulos",
+                        ts!("Orden de subtítulos", "Subtitle order"),
                         &mut state.rule_draft.sub_order_csv,
                         "spa, eng",
                         full_w,
@@ -456,7 +479,10 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                         ui,
                         &t,
                         "batch_ext_fallback",
-                        "Idioma de subtítulos externos sin idioma",
+                        ts!(
+                            "Idioma de subtítulos externos sin idioma",
+                            "Language for untagged external subtitles"
+                        ),
                         &mut state.rule_draft.ext_sub_default_lang,
                         "spa",
                         full_w,
@@ -467,14 +493,14 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Archivos en paralelo")
+                        RichText::new(ts!("Archivos en paralelo", "Files in parallel"))
                             .size(t.typography.small)
                             .color(t.colors.subtle_foreground),
                     );
                     let mut workers = Some(state.batch_workers.clamp(1, 4));
                     let worker_labels: Vec<String> = (1..=4usize).map(|n| n.to_string()).collect();
                     let resp = Select::new("batch_workers", &mut workers)
-                        .label("Archivos en paralelo")
+                        .label(ts!("Archivos en paralelo", "Files in parallel"))
                         .width(90.0)
                         .show(ui, &t, |s| {
                             for n in 1..=4usize {
@@ -486,8 +512,16 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                     {
                         state.batch_workers = n;
                     }
-                    muted_note(ui, &t, "Más de 1 solo ayuda en discos SSD.");
-                });
+                    muted_note(
+                        ui,
+                        &t,
+                        ts!(
+                            "Más de 1 solo ayuda en discos SSD.",
+                            "More than 1 only helps on SSDs."
+                        ),
+                    );
+                },
+            );
 
             if edited {
                 state.sync_rule_from_draft();
@@ -503,7 +537,7 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                 let _ = Separator::new().show(ui, &t);
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Registro del último lote")
+                    RichText::new(ts!("Registro del último lote", "Last batch log"))
                         .size(t.typography.label)
                         .color(t.colors.foreground),
                 );
@@ -542,9 +576,9 @@ pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
                             .truncate(),
                         );
                         if Button::new(if state.expanded_log_idx == Some(idx) {
-                            "Ocultar log"
+                            ts!("Ocultar log", "Hide log")
                         } else {
-                            "Ver log"
+                            ts!("Ver log", "View log")
                         })
                         .variant(ActionVariant::Ghost)
                         .size(ActionSize::Sm)
@@ -610,7 +644,7 @@ fn show_changes(ui: &mut egui::Ui, state: &AppState, t: &Tokens) {
         .collect();
     let unchanged = total - state.dry_run_plans.iter().filter(|p| p.has_changes).count();
     ui.label(
-        RichText::new("Qué va a cambiar")
+        RichText::new(ts!("Qué va a cambiar", "What will change"))
             .size(t.typography.label)
             .color(t.colors.foreground),
     );
@@ -632,7 +666,10 @@ fn show_change_list(
         muted_note(
             ui,
             t,
-            "Marca archivos en la tabla para ver aquí los cambios.",
+            ts!(
+                "Marca archivos en la tabla para ver aquí los cambios.",
+                "Tick files in the table to see their changes here."
+            ),
         );
         return;
     }
@@ -640,7 +677,10 @@ fn show_change_list(
         muted_note(
             ui,
             t,
-            "Nada todavía. Desmarca un idioma o elige una pista por defecto.",
+            ts!(
+                "Nada todavía. Desmarca un idioma o elige una pista por defecto.",
+                "Nothing yet. Untick a language or pick a default track."
+            ),
         );
         return;
     }
@@ -690,11 +730,15 @@ fn show_change_list(
     }
     if changed.len() > limit {
         ui.add_space(4.0);
-        if Button::new(&format!("Mostrar {} archivos más", changed.len() - limit))
-            .variant(ActionVariant::Ghost)
-            .size(ActionSize::Sm)
-            .show(ui, t)
-            .clicked()
+        if Button::new(&tr!(
+            "Mostrar {} archivos más",
+            "Show {} more files",
+            changed.len() - limit
+        ))
+        .variant(ActionVariant::Ghost)
+        .size(ActionSize::Sm)
+        .show(ui, t)
+        .clicked()
         {
             ui.data_mut(|d| d.insert_temp(show_all_id, true));
         }
@@ -705,9 +749,16 @@ fn show_change_list(
             ui,
             t,
             &if unchanged == 1 {
-                "1 archivo más se queda como está.".to_string()
+                ts!(
+                    "1 archivo más se queda como está.",
+                    "1 more file stays as it is."
+                )
+                .to_string()
             } else {
-                format!("{unchanged} archivos más se quedan como están.")
+                tr!(
+                    "{unchanged} archivos más se quedan como están.",
+                    "{unchanged} more files stay as they are."
+                )
             },
         );
     }
@@ -719,10 +770,11 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
 
     if state.is_remuxing {
         let progress_label = if state.remux_current_file.is_empty() {
-            "Aplicando cambios…".to_string()
+            ts!("Aplicando cambios…", "Applying changes…").to_string()
         } else {
-            format!(
+            tr!(
                 "Aplicando {} de {}: {} — {}",
+                "Applying {} of {}: {} — {}",
                 state.remux_current_index,
                 state.remux_total,
                 state.remux_current_file,
@@ -740,14 +792,14 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
         .tooltip(t, state.remux_progress_text.clone());
         ui.add_space(4.0);
         let _ = Progress::determinate(state.remux_progress_frac)
-            .label("Progreso total del lote")
+            .label(ts!("Progreso total del lote", "Overall batch progress"))
             .show(ui, t);
         ui.add_space(4.0);
         let _ = Progress::determinate(state.remux_current_fraction)
-            .label("Progreso del archivo actual")
+            .label(ts!("Progreso del archivo actual", "Current file progress"))
             .show(ui, t);
         ui.add_space(6.0);
-        if Button::new("Cancelar")
+        if Button::new(ts!("Cancelar", "Cancel"))
             .variant(ActionVariant::Secondary)
             .leading_icon(ph::X)
             .show(ui, t)
@@ -763,11 +815,20 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
         .as_ref()
         .is_some_and(|tool| tool.ffmpeg.available || tool.mkvmerge.available);
     let disabled_reason = if tools.is_none() {
-        Some("Esperando detección de herramientas…")
+        Some(ts!(
+            "Esperando detección de herramientas…",
+            "Waiting for tool detection…"
+        ))
     } else if !can_remux {
-        Some("Instala ffmpeg o mkvmerge para aplicar cambios.")
+        Some(ts!(
+            "Instala ffmpeg o mkvmerge para aplicar cambios.",
+            "Install ffmpeg or mkvmerge to apply changes."
+        ))
     } else if changed_plans == 0 {
-        Some("Todavía no hay cambios que aplicar.")
+        Some(ts!(
+            "Todavía no hay cambios que aplicar.",
+            "No changes to apply yet."
+        ))
     } else {
         None
     };
@@ -782,17 +843,23 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
         let cancelled = state.remux_outcomes.iter().filter(|o| o.cancelled).count();
         ui.label(
             RichText::new(if cancelled > 0 {
-                format!(
+                tr!(
                     "Lote cancelado: {}, {}, {}",
-                    count_of(ok, "correcto", "correctos"),
-                    count_of(failed, "fallo", "fallos"),
-                    count_of(cancelled, "cancelado", "cancelados")
+                    "Batch cancelled: {}, {}, {}",
+                    count_of(ok, ts!("correcto", "done"), ts!("correctos", "done")),
+                    count_of(failed, ts!("fallo", "failed"), ts!("fallos", "failed")),
+                    count_of(
+                        cancelled,
+                        ts!("cancelado", "cancelled"),
+                        ts!("cancelados", "cancelled")
+                    )
                 )
             } else {
-                format!(
+                tr!(
                     "Lote terminado: {}, {}",
-                    count_of(ok, "correcto", "correctos"),
-                    count_of(failed, "fallo", "fallos")
+                    "Batch finished: {}, {}",
+                    count_of(ok, ts!("correcto", "done"), ts!("correctos", "done")),
+                    count_of(failed, ts!("fallo", "failed"), ts!("fallos", "failed"))
                 )
             })
             .size(t.typography.label)
@@ -812,7 +879,7 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
                     name,
                     o.error
                         .clone()
-                        .unwrap_or_else(|| "Error desconocido.".into()),
+                        .unwrap_or_else(|| ts!("Error desconocido.", "Unknown error.").into()),
                 )
             })
             .collect();
@@ -844,11 +911,16 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
     let engine_hint = tools
         .as_ref()
         .filter(|tool| !tool.mkvmerge.available && tool.ffmpeg.available)
-        .map(|_| "Se usará ffmpeg, porque mkvmerge no está instalado.");
+        .map(|_| {
+            ts!(
+                "Se usará ffmpeg, porque mkvmerge no está instalado.",
+                "Using ffmpeg because mkvmerge is not installed."
+            )
+        });
     let label = match changed_plans {
-        0 => "Aplicar cambios".to_string(),
-        1 => "Aplicar a 1 archivo".to_string(),
-        n => format!("Aplicar a {n} archivos"),
+        0 => ts!("Aplicar cambios", "Apply changes").to_string(),
+        1 => ts!("Aplicar a 1 archivo", "Apply to 1 file").to_string(),
+        n => tr!("Aplicar a {n} archivos", "Apply to {n} files"),
     };
     let mut apply_clicked = false;
     let mut undo_clicked = false;
@@ -865,16 +937,29 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
             apply_clicked = disabled_reason.is_none() && btn.clicked();
         }
         if any_backup {
-            undo_clicked = Button::new("Deshacer")
+            undo_clicked = Button::new(ts!("Deshacer", "Undo"))
                 .variant(ActionVariant::Secondary)
                 .leading_icon(ph::ARROW_COUNTER_CLOCKWISE)
                 .show(ui, t)
-                .tooltip(t, "Restaurar los originales desde las copias de seguridad")
+                .tooltip(
+                    t,
+                    ts!(
+                        "Restaurar los originales desde las copias de seguridad",
+                        "Restore the originals from the backups"
+                    ),
+                )
                 .clicked();
         }
     });
     if finished && !any_backup {
-        muted_note(ui, t, "Sin copia de seguridad: no se puede deshacer.");
+        muted_note(
+            ui,
+            t,
+            ts!(
+                "Sin copia de seguridad: no se puede deshacer.",
+                "No backup: this cannot be undone."
+            ),
+        );
     } else if !finished {
         muted_note(
             ui,
@@ -882,9 +967,15 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
             match disabled_reason {
                 Some(reason) if changed_plans > 0 || tools.is_none() => reason,
                 _ if state.rule.keep_backup => {
-                    "No recodifica. Guarda una copia .bak de cada original."
+                    ts!(
+                        "No recodifica. Guarda una copia .bak de cada original.",
+                        "No re-encoding. Keeps a .bak copy of every original."
+                    )
                 }
-                _ => "No recodifica. Sin copia de seguridad: no se podrá deshacer.",
+                _ => ts!(
+                    "No recodifica. Sin copia de seguridad: no se podrá deshacer.",
+                    "No re-encoding. No backup: this cannot be undone."
+                ),
             },
         );
     }

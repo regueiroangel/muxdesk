@@ -4,15 +4,28 @@ use eframe::egui::{self, RichText};
 use muxdesk_core::{
     ClipPreset, discord_bitrates, format_bytes, format_duration, format_timecode, parse_timecode,
 };
+use muxdesk_core::{tr, ts};
 use tokito_ui::components::{ActionVariant, Button, Collapsible, Progress, Select, TooltipExt};
 use tokito_ui::icons::ph;
 
 fn preset_description(preset: ClipPreset) -> &'static str {
     match preset {
-        ClipPreset::LosslessCopy => "Copia directa de vídeo, audio y subtítulos sin recodificar.",
-        ClipPreset::Discord10Mb => "H.264 + AAC ajustado para caber bajo 10 MB.",
-        ClipPreset::Shorts9x16 => "1080×1920 vertical con recorte y escalado + faststart.",
-        ClipPreset::H264VaapiSafe => "8-bit yuv420p compatible; VAAPI si hay GPU, si no libx264.",
+        ClipPreset::LosslessCopy => ts!(
+            "Copia directa de vídeo, audio y subtítulos sin recodificar.",
+            "Straight copy of video, audio and subtitles, no re-encoding."
+        ),
+        ClipPreset::Discord10Mb => ts!(
+            "H.264 + AAC ajustado para caber bajo 10 MB.",
+            "H.264 + AAC sized to fit under 10 MB."
+        ),
+        ClipPreset::Shorts9x16 => ts!(
+            "1080×1920 vertical con recorte y escalado + faststart.",
+            "Vertical 1080×1920, cropped and scaled + faststart."
+        ),
+        ClipPreset::H264VaapiSafe => ts!(
+            "8-bit yuv420p compatible; VAAPI si hay GPU, si no libx264.",
+            "Compatible 8-bit yuv420p; VAAPI when there is a GPU, otherwise libx264."
+        ),
     }
 }
 
@@ -30,7 +43,7 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("Selecciona un vídeo para recortar un clip.")
+                        RichText::new(ts!("Selecciona un vídeo para recortar un clip.", "Select a video to cut a clip."))
                             .size(t.typography.body)
                             .color(t.colors.muted_foreground),
                     );
@@ -50,8 +63,8 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
             ui.add(
                 egui::Label::new(
                     RichText::new(match duration_ms {
-                        Some(dur) => format!("Duración {}", format_duration(Some(dur))),
-                        None => "Duración desconocida".to_string(),
+                        Some(dur) => tr!("Duración {}", "Length {}", format_duration(Some(dur))),
+                        None => ts!("Duración desconocida", "Unknown length").to_string(),
                     })
                     .size(t.typography.small)
                     .color(t.colors.muted_foreground),
@@ -74,7 +87,7 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                 ui,
                 &t,
                 "clip_in_field",
-                "Inicio (I)",
+                ts!("Inicio (I)", "Start (I)"),
                 &mut state.clip_in_text,
                 "00:00:00.000",
                 field_w,
@@ -88,7 +101,7 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                 ui,
                 &t,
                 "clip_out_field",
-                "Fin (O)",
+                ts!("Fin (O)", "End (O)"),
                 &mut state.clip_out_text,
                 "00:00:00.000",
                 field_w,
@@ -105,9 +118,10 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "El clip dura {} s.",
-                                format!("{:.1}", clip_ms as f64 / 1000.0).replace('.', ",")
+                            RichText::new(tr!(
+                                "El clip dura {} s.", "The clip lasts {} s.",
+                                format!("{:.1}", clip_ms as f64 / 1000.0)
+                                    .replace('.', ts!(",", "."))
                             ))
                             .size(t.typography.small)
                             .color(t.colors.subtle_foreground),
@@ -159,10 +173,10 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                 let automatic = u32::MAX;
                 let mut chosen = Some(state.clip_audio_idx.unwrap_or(automatic));
                 let resp = Select::new("muxdesk_clip_audio", &mut chosen)
-                    .label("Audio del clip")
+                    .label(ts!("Audio del clip", "Clip audio"))
                     .width(ui.available_width().clamp(120.0, 520.0))
                     .show(ui, &t, |s| {
-                        let _ = s.option(automatic, "Automática (primera)");
+                        let _ = s.option(automatic, ts!("Automática (primera)", "Automatic (first)"));
                         for (idx, label) in &audio_labels {
                             let _ = s.option(*idx, label);
                         }
@@ -183,13 +197,13 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                 ClipPreset::H264VaapiSafe,
             ];
             ui.label(
-                RichText::new("Formato")
+                RichText::new(ts!("Formato", "Format"))
                     .size(t.typography.small)
                     .color(t.colors.subtle_foreground),
             );
             let mut chosen = Some(state.clip_preset);
             let resp = Select::new("muxdesk_clip_preset", &mut chosen)
-                .label("Formato")
+                .label(ts!("Formato", "Format"))
                 .width(ui.available_width().clamp(120.0, 520.0))
                 .show(ui, &t, |s| {
                     for preset in presets {
@@ -224,15 +238,15 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                         muted_note(
                             ui,
                             &t,
-                            &format!(
-                                "Bitrates estimados: ≈ {vkbps} kbps vídeo + {akbps} kbps audio (objetivo <10 MB)."
+                            &tr!(
+                                "Bitrates estimados: ≈ {vkbps} kbps vídeo + {akbps} kbps audio (objetivo <10 MB).", "Estimated bitrates: ≈ {vkbps} kbps video + {akbps} kbps audio (target <10 MB)."
                             ),
                         );
                     }
                     Err(_) => muted_note(
                         ui,
                         &t,
-                        "Indica un rango válido para calcular el bitrate Discord.",
+                        ts!("Indica un rango válido para calcular el bitrate Discord.", "Enter a valid range to compute the Discord bitrate."),
                     ),
                 }
             }
@@ -243,9 +257,9 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                 ui,
                 &t,
                 "clip_output_field",
-                "Archivo de salida",
+                ts!("Archivo de salida", "Output file"),
                 &mut state.clip_output_path,
-                "Ruta del clip de salida…",
+                ts!("Ruta del clip de salida…", "Output clip path…"),
                 field_w,
             )
             .changed()
@@ -253,18 +267,18 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                 state.clip_output_auto = false;
             }
             ui.add_space(4.0);
-            if Button::new("Volver a sugerir nombre")
+            if Button::new(ts!("Volver a sugerir nombre", "Suggest a name again"))
                 .variant(ActionVariant::Secondary)
                 .leading_icon(ph::ARROWS_CLOCKWISE)
                 .show(ui, &t)
-                .tooltip(&t, "Calcula otra vez la ruta a partir del vídeo y el formato")
+                .tooltip(&t, ts!("Calcula otra vez la ruta a partir del vídeo y el formato", "Work out the path again from the video and the format"))
                 .clicked()
             {
                 state.clip_output_auto = true;
                 state.update_clip_output_suggestion();
             }
             if state.clip_output_auto {
-                muted_note(ui, &t, "Nombre sugerido. Puedes cambiarlo.");
+                muted_note(ui, &t, ts!("Nombre sugerido. Puedes cambiarlo.", "Suggested name. You can change it."));
             }
             ui.add_space(12.0);
 
@@ -278,13 +292,13 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
 
             if state.clip_exporting {
                 let _ = Progress::determinate(state.clip_progress.clamp(0.0, 1.0))
-                    .label("Exportando clip")
+                    .label(ts!("Exportando clip", "Exporting clip"))
                     .show(ui, &t);
                 ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(
                         RichText::new(if state.clip_stage.is_empty() {
-                            "Exportando clip…"
+                            ts!("Exportando clip…", "Exporting clip…")
                         } else {
                             state.clip_stage.as_str()
                         })
@@ -294,7 +308,7 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                     .wrap(),
                 );
                 ui.add_space(4.0);
-                if Button::new("Cancelar exportación")
+                if Button::new(ts!("Cancelar exportación", "Cancel export"))
                     .variant(ActionVariant::Secondary)
                     .leading_icon(ph::X)
                     .show(ui, &t)
@@ -304,15 +318,15 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                 }
             } else {
                 let reason = if !ffmpeg_ok {
-                    Some("ffmpeg no está instalado; necesario para exportar clips.")
+                    Some(ts!("ffmpeg no está instalado; necesario para exportar clips.", "ffmpeg is not installed; it is needed to export clips."))
                 } else if !range_ok {
-                    Some("El rango de inicio y fin no es válido.")
+                    Some(ts!("El rango de inicio y fin no es válido.", "The start and end range is not valid."))
                 } else if !output_ok {
-                    Some("Indica una ruta de salida para el clip.")
+                    Some(ts!("Indica una ruta de salida para el clip.", "Enter an output path for the clip."))
                 } else {
                     None
                 };
-                let btn = Button::new("Exportar clip")
+                let btn = Button::new(ts!("Exportar clip", "Export clip"))
                     .leading_icon(ph::SCISSORS)
                     .disabled(reason.is_some())
                     .show(ui, &t);
@@ -340,11 +354,11 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                     ui.add(
                         egui::Label::new(
                             RichText::new(if outcome.succeeded {
-                                "Clip exportado"
+                                ts!("Clip exportado", "Clip exported")
                             } else if outcome.cancelled {
-                                "Exportación cancelada"
+                                ts!("Exportación cancelada", "Export cancelled")
                             } else {
-                                "Error al exportar"
+                                ts!("Error al exportar", "Export error")
                             })
                             .size(t.typography.label)
                             .color(color),
@@ -389,7 +403,7 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
                 let _ = Collapsible::new(ui, "clip_log_collapsible").show(
                     ui,
                     &t,
-                    "Detalles técnicos",
+                    ts!("Detalles técnicos", "Technical details"),
                     |ui| {
                         if !outcome.command_preview.is_empty() {
                             ui.add(
@@ -435,7 +449,10 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
     let mut test_clicked = false;
     let mut refresh_clicked = false;
     let _ = tokito_ui::components::Dialog::new("jellyfin_dialog", "Jellyfin")
-        .description("Refresca la biblioteca de Jellyfin al terminar un lote.")
+        .description(ts!(
+            "Refresca la biblioteca de Jellyfin al terminar un lote.",
+            "Refreshes the Jellyfin library when a batch ends."
+        ))
         .labels(crate::ui::dialog_labels())
         .open(&mut open)
         .show(&ctx, &t, |ui| {
@@ -444,8 +461,11 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
                 ui,
                 &t,
                 &mut state.jellyfin.enabled,
-                "Activar al terminar lote",
-                Some("Tras un lote correcto envía el refresco de la biblioteca."),
+                ts!("Activar al terminar lote", "Run after each batch"),
+                Some(ts!(
+                    "Tras un lote correcto envía el refresco de la biblioteca.",
+                    "Sends the library refresh after a successful batch."
+                )),
             )
             .changed()
             {
@@ -474,7 +494,7 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
                     &t,
                     "jellyfin_api_key_visible",
                     &mut state.jellyfin.api_key,
-                    "API key de Jellyfin",
+                    ts!("API key de Jellyfin", "Jellyfin API key"),
                     w,
                 );
             } else {
@@ -483,7 +503,7 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
                     &t,
                     "jellyfin_api_key",
                     &mut state.jellyfin.api_key,
-                    "API key de Jellyfin",
+                    ts!("API key de Jellyfin", "Jellyfin API key"),
                     w,
                 );
             }
@@ -491,7 +511,7 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
                 ui,
                 &t,
                 &mut state.jellyfin_api_key_visible,
-                "Mostrar API key",
+                ts!("Mostrar API key", "Show API key"),
                 None,
             );
             ui.add_space(6.0);
@@ -499,15 +519,18 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
                 ui,
                 &t,
                 "jellyfin_library",
-                "Library ID (opcional)",
+                ts!("Library ID (opcional)", "Library ID (optional)"),
                 &mut state.jellyfin_library_id_text,
-                "Vacío = refrescar toda la biblioteca",
+                ts!(
+                    "Vacío = refrescar toda la biblioteca",
+                    "Empty = refresh the whole library"
+                ),
                 w,
             );
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if Button::new("Guardar")
+                if Button::new(ts!("Guardar", "Save"))
                     .leading_icon(ph::FLOPPY_DISK)
                     .show(ui, &t)
                     .clicked()
@@ -515,23 +538,23 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
                     save_clicked = true;
                 }
                 let busy = state.jellyfin_busy;
-                let test = Button::new("Probar conexión")
+                let test = Button::new(ts!("Probar conexión", "Test connection"))
                     .variant(ActionVariant::Secondary)
                     .leading_icon(ph::PLUG)
                     .disabled(busy)
                     .show(ui, &t);
                 if busy && state.jellyfin_op_in_flight == Some(JellyfinOperation::Test) {
-                    let _ = test.tooltip(&t, "Probando conexión…");
+                    let _ = test.tooltip(&t, ts!("Probando conexión…", "Testing connection…"));
                 } else if test.clicked() {
                     test_clicked = true;
                 }
-                let refresh = Button::new("Refrescar ahora")
+                let refresh = Button::new(ts!("Refrescar ahora", "Refresh now"))
                     .variant(ActionVariant::Secondary)
                     .leading_icon(ph::ARROWS_CLOCKWISE)
                     .disabled(busy)
                     .show(ui, &t);
                 if busy && state.jellyfin_op_in_flight == Some(JellyfinOperation::Refresh) {
-                    let _ = refresh.tooltip(&t, "Refresco en curso…");
+                    let _ = refresh.tooltip(&t, ts!("Refresco en curso…", "Refreshing…"));
                 } else if refresh.clicked() {
                     refresh_clicked = true;
                 }
@@ -553,7 +576,10 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
             muted_note(
                 ui,
                 &t,
-                "La API key se guarda en la configuración local de muxdesk (jellyfin.toml).",
+                ts!(
+                    "La API key se guarda en la configuración local de muxdesk (jellyfin.toml).",
+                    "The API key is stored in muxdesk's local settings (jellyfin.toml)."
+                ),
             );
         });
     state.show_jellyfin_dialog = open;

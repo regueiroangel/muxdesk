@@ -8,6 +8,7 @@ pub mod waveform_sync;
 
 use eframe::egui::{self, Color32, Response, RichText, Ui};
 use muxdesk_core::{CompatStatus, DirectPlayReport};
+use muxdesk_core::{tr, ts};
 use tokito_ui::icons::ph;
 use tokito_ui::{Tokens, components as c, theme};
 
@@ -114,7 +115,7 @@ pub fn chips(ui: &mut Ui, t: &Tokens, chips: &[Chip]) -> Response {
         painter.text(
             rect.left_center(),
             egui::Align2::LEFT_CENTER,
-            "Ninguno",
+            ts!("Ninguno", "None"),
             egui::FontId::proportional(t.typography.small),
             t.colors.muted_foreground,
         );
@@ -198,7 +199,7 @@ pub fn video_summary(v: &muxdesk_core::VideoTrack) -> String {
         other => other.to_ascii_uppercase(),
     });
     if let Some(bits) = v.bit_depth.filter(|b| *b > 8) {
-        parts.push(format!("{bits} bits"));
+        parts.push(tr!("{bits} bits", "{bits}-bit"));
     }
     if v.hdr {
         parts.push("HDR".to_string());
@@ -235,10 +236,10 @@ pub fn status_kind(status: CompatStatus) -> c::BannerKind {
 /// Spanish verdict label used in the table, tabs and details panel.
 pub fn verdict_label(status: CompatStatus) -> &'static str {
     match status {
-        CompatStatus::DirectPlay => "Directo",
-        CompatStatus::DirectStream => "Conversión ligera",
-        CompatStatus::Transcode => "Transcodifica",
-        CompatStatus::Unknown => "Sin verificar",
+        CompatStatus::DirectPlay => ts!("Directo", "Direct"),
+        CompatStatus::DirectStream => ts!("Conversión ligera", "Light conversion"),
+        CompatStatus::Transcode => ts!("Transcodifica", "Transcode"),
+        CompatStatus::Unknown => ts!("Sin verificar", "Unverified"),
     }
 }
 
@@ -263,7 +264,11 @@ pub fn verdict_cell(ui: &mut Ui, t: &Tokens, status: CompatStatus) -> Response {
 pub fn report_tooltip(report: &DirectPlayReport) -> String {
     if report.reasons.is_empty() {
         match report.status {
-            CompatStatus::DirectPlay => "Se reproduce directamente sin recodificar.".to_string(),
+            CompatStatus::DirectPlay => ts!(
+                "Se reproduce directamente sin recodificar.",
+                "Plays directly, no re-encoding."
+            )
+            .to_string(),
             _ => verdict_label(report.status).to_string(),
         }
     } else {
@@ -435,10 +440,10 @@ pub fn begin_frame_data(ctx: &egui::Context) {
 
 pub fn dialog_labels() -> c::overlays::DialogLabels {
     let mut labels = c::overlays::DialogLabels::default();
-    labels.close = "Cerrar".to_string();
-    labels.sheet = "Hoja".to_string();
-    labels.drawer = "Panel".to_string();
-    labels.resize_drawer = "Cambiar tamaño del panel".to_string();
+    labels.close = ts!("Cerrar", "Close").to_string();
+    labels.sheet = ts!("Hoja", "Sheet").to_string();
+    labels.drawer = ts!("Panel", "Panel").to_string();
+    labels.resize_drawer = ts!("Cambiar tamaño del panel", "Resize panel").to_string();
     labels
 }
 

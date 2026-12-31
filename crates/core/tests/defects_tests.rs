@@ -312,6 +312,7 @@ fn unknown_codec_info_does_not_directplay() {
 
 #[test]
 fn unknown_status_is_distinct_from_transcode_and_directplay() {
+    muxdesk_core::i18n::set_lang(muxdesk_core::i18n::Lang::Es);
     let profiles = builtin_profiles();
     let chrome = find_profile(&profiles, "chrome_web").expect("chrome_web");
     let unknown = video_only_media("vp9", None, None);
@@ -470,6 +471,7 @@ fn remux_preserves_extra_track_dispositions() {
 
 #[test]
 fn stale_plan_is_refused_before_and_during_execution() {
+    muxdesk_core::i18n::set_lang(muxdesk_core::i18n::Lang::Es);
     let tmp = TempDir::new("stale");
     let source = generate_multi_audio_mkv(tmp.path(), "stale.mkv", &["und", "eng"]);
     let scan = scan_directory(
@@ -704,6 +706,7 @@ fn backup_path_exhaustion_errors_without_overwriting_backup() {
 #[cfg(unix)]
 #[test]
 fn rollback_refuses_when_current_file_changed() {
+    muxdesk_core::i18n::set_lang(muxdesk_core::i18n::Lang::Es);
     let tmp = TempDir::new("rollback_changed");
     let source = generate_multi_audio_mkv(tmp.path(), "rollback.mkv", &["jpn", "eng"]);
     let scan = scan_directory(

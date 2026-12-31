@@ -12,6 +12,7 @@ use muxdesk_core::{
     save_jellyfin_config, scan_directory, shift_internal_subtitle_lossless, shift_subtitle_file,
     test_connection, trigger_library_refresh,
 };
+use muxdesk_core::{tr, ts};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -687,6 +688,23 @@ impl AppState {
             .min(self.profiles.len().saturating_sub(1))]
     }
 
+    /// Switch the interface language and rebuild every text already computed.
+    pub fn set_language(&mut self, lang: muxdesk_core::i18n::Lang) {
+        if let Err(err) = muxdesk_core::i18n::save_lang(lang) {
+            self.toast_message = Some((
+                tr!("No se pudo guardar: {err}", "Could not save: {err}"),
+                true,
+            ));
+        }
+        for fresh in builtin_profiles() {
+            if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == fresh.id) {
+                *slot = fresh;
+            }
+        }
+        self.reevaluate_all_directplay();
+        self.plans_dirty = true;
+    }
+
     pub fn reevaluate_all_directplay(&mut self) {
         let profile = self.active_profile().clone();
         for entry in &mut self.entries {
@@ -869,7 +887,7 @@ impl AppState {
         let tx = self.tx.clone();
         thread::spawn(move || {
             if let Some(dir) = rfd::FileDialog::new()
-                .set_title("Abrir carpeta de vídeos")
+                .set_title(ts!("Abrir carpeta de vídeos", "Open video folder"))
                 .pick_folder()
             {
                 let _ = tx.send(BgEvent::FolderPicked(dir));
@@ -881,8 +899,11 @@ impl AppState {
         let tx = self.tx.clone();
         thread::spawn(move || {
             if let Some(path) = rfd::FileDialog::new()
-                .set_title("Cargar perfil DirectPlay (TOML/JSON)")
-                .add_filter("Perfiles", &["toml", "json"])
+                .set_title(ts!(
+                    "Cargar perfil DirectPlay (TOML/JSON)",
+                    "Load DirectPlay profile (TOML/JSON)"
+                ))
+                .add_filter(ts!("Perfiles", "Profiles"), &["toml", "json"])
                 .pick_file()
             {
                 let res = load_profile_from_file(&path);
@@ -895,8 +916,11 @@ impl AppState {
         let tx = self.tx.clone();
         thread::spawn(move || {
             if let Some(path) = rfd::FileDialog::new()
-                .set_title("Cargar regla por lote (TOML/JSON)")
-                .add_filter("Reglas", &["toml", "json"])
+                .set_title(ts!(
+                    "Cargar regla por lote (TOML/JSON)",
+                    "Load batch rule (TOML/JSON)"
+                ))
+                .add_filter(ts!("Reglas", "Rules"), &["toml", "json"])
                 .pick_file()
             {
                 let res = BatchRule::load_from_file(&path);
@@ -911,7 +935,10 @@ impl AppState {
         if let Ok(toml_str) = rule_clone.to_toml_pretty() {
             thread::spawn(move || {
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Guardar regla por lote (TOML)")
+                    .set_title(ts!(
+                        "Guardar regla por lote (TOML)",
+                        "Save batch rule (TOML)"
+                    ))
                     .set_file_name("regla-muxdesk.toml")
                     .add_filter("TOML", &["toml"])
                     .save_file()
@@ -919,7 +946,14 @@ impl AppState {
                     let _ = std::fs::write(path, toml_str);
                 }
             });
-            self.toast_message = Some(("Diálogo para guardar regla abierto.".into(), false));
+            self.toast_message = Some((
+                ts!(
+                    "Diálogo para guardar regla abierto.",
+                    "Save-rule dialog opened."
+                )
+                .into(),
+                false,
+            ));
         }
     }
 
@@ -928,7 +962,14 @@ impl AppState {
             prev.store(true, Ordering::Relaxed);
         }
         if !dir.exists() {
-            self.toast_message = Some((format!("La ruta no existe: {}", dir.display()), true));
+            self.toast_message = Some((
+                tr!(
+                    "La ruta no existe: {}",
+                    "Path does not exist: {}",
+                    dir.display()
+                ),
+                true,
+            ));
             return;
         }
         self.folder_input = dir.display().to_string();
@@ -1025,14 +1066,25 @@ impl AppState {
 
         if plans.is_empty() {
             self.toast_message = Some((
-                "No hay cambios pendientes en los archivos seleccionados.".into(),
+                ts!(
+                    "No hay cambios pendientes en los archivos seleccionados.",
+                    "The selected files have no pending changes."
+                )
+                .into(),
                 false,
             ));
             return;
         }
 
         let Some(tools) = self.tools.clone() else {
-            self.toast_message = Some(("Esperando detección de herramientas...".into(), true));
+            self.toast_message = Some((
+                ts!(
+                    "Esperando detección de herramientas...",
+                    "Waiting for tool detection..."
+                )
+                .into(),
+                true,
+            ));
             return;
         };
 
@@ -1046,7 +1098,11 @@ impl AppState {
         self.remux_current_index = 0;
         self.remux_total = plans.len();
         self.remux_stage.clear();
-        self.remux_progress_text = format!("Iniciando lote ({} archivos)...", plans.len());
+        self.remux_progress_text = tr!(
+            "Iniciando lote ({} archivos)...",
+            "Starting batch ({} files)...",
+            plans.len()
+        );
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.remux_cancel = Some(cancel.clone());
@@ -1095,7 +1151,8 @@ impl AppState {
     pub fn cancel_remux(&mut self) {
         if let Some(c) = &self.remux_cancel {
             c.store(true, Ordering::Relaxed);
-            self.remux_progress_text = "Cancelando de forma segura...".to_string();
+            self.remux_progress_text =
+                ts!("Cancelando de forma segura...", "Cancelling safely...").to_string();
         }
     }
 
@@ -1113,9 +1170,10 @@ impl AppState {
                         let _ = cache.invalidate(&outcome.source_path);
                     }
                     outcome.backup_path = None;
-                    outcome
-                        .log
-                        .push_str("\n[DESHACER] Original restaurado desde la copia de seguridad.");
+                    outcome.log.push_str(ts!(
+                        "\n[DESHACER] Original restaurado desde la copia de seguridad.",
+                        "\n[UNDO] Original restored from the backup."
+                    ));
                     restored += 1;
                 }
                 Err(err) => {
@@ -1125,9 +1183,14 @@ impl AppState {
         }
         if restored > 0 {
             self.toast_message = Some((
-                format!(
+                tr!(
                     "Deshecho: {}.",
-                    crate::ui::count_of(restored, "archivo restaurado", "archivos restaurados")
+                    "Undone: {}.",
+                    crate::ui::count_of(
+                        restored,
+                        ts!("archivo restaurado", "file restored"),
+                        ts!("archivos restaurados", "files restored")
+                    )
                 ),
                 false,
             ));
@@ -1137,7 +1200,11 @@ impl AppState {
         }
         if !failed.is_empty() {
             self.toast_message = Some((
-                format!("No se pudo deshacer todo: {}", failed.join("; ")),
+                tr!(
+                    "No se pudo deshacer todo: {}",
+                    "Could not undo everything: {}",
+                    failed.join("; ")
+                ),
                 true,
             ));
         }
@@ -1327,7 +1394,11 @@ impl AppState {
                         let result = match &target {
                             SubtitleTarget::Internal { sub_index } => match tools.as_ref() {
                                 Some(t) => extract_internal_subtitle(&video_path, *sub_index, t),
-                                None => Err("Esperando detección de herramientas...".to_string()),
+                                None => Err(ts!(
+                                    "Esperando detección de herramientas...",
+                                    "Waiting for tool detection..."
+                                )
+                                .to_string()),
                             },
                             SubtitleTarget::External { path: sp } => parse_subtitle_file(sp),
                         };
@@ -1339,8 +1410,11 @@ impl AppState {
                     });
                 } else if self.tools.is_some() {
                     self.sync_doc_failed_key = Some(key.clone());
-                    let msg = "ffmpeg no está instalado; no se pueden extraer subtítulos internos."
-                        .to_string();
+                    let msg = ts!(
+                        "ffmpeg no está instalado; no se pueden extraer subtítulos internos.",
+                        "ffmpeg is not installed; internal subtitles cannot be extracted."
+                    )
+                    .to_string();
                     self.sync_doc_error = Some(msg.clone());
                     self.toast_message = Some((msg, true));
                 }
@@ -1410,10 +1484,11 @@ impl AppState {
                         }
                         res
                     }
-                    None => Err(
-                        "ffmpeg no está instalado; no se puede calcular la forma de onda."
-                            .to_string(),
-                    ),
+                    None => Err(ts!(
+                        "ffmpeg no está instalado; no se puede calcular la forma de onda.",
+                        "ffmpeg is not installed; the waveform cannot be computed."
+                    )
+                    .to_string()),
                 };
                 let _ = tx.send(BgEvent::WaveformLoaded {
                     file_path: path2,
@@ -1481,25 +1556,43 @@ impl AppState {
             return;
         }
         let Some(path) = self.active_entry().map(|e| e.media.path.clone()) else {
-            self.toast_message = Some(("Selecciona un vídeo primero.".into(), true));
+            self.toast_message = Some((
+                ts!("Selecciona un vídeo primero.", "Select a video first.").into(),
+                true,
+            ));
             return;
         };
         let Some(doc) = self.sync_doc.clone() else {
             self.toast_message = Some((
-                "Espera a que se cargue el subtítulo para auto-alinear.".into(),
+                ts!(
+                    "Espera a que se cargue el subtítulo para auto-alinear.",
+                    "Wait for the subtitle to load before auto-aligning."
+                )
+                .into(),
                 true,
             ));
             return;
         };
         let Some(waveform) = self.waveform.clone() else {
             self.toast_message = Some((
-                "Espera a que se calcule la forma de onda para auto-alinear.".into(),
+                ts!(
+                    "Espera a que se calcule la forma de onda para auto-alinear.",
+                    "Wait for the waveform before auto-aligning."
+                )
+                .into(),
                 true,
             ));
             return;
         };
         let Some(tools) = self.tools.clone() else {
-            self.toast_message = Some(("Esperando detección de herramientas...".into(), true));
+            self.toast_message = Some((
+                ts!(
+                    "Esperando detección de herramientas...",
+                    "Waiting for tool detection..."
+                )
+                .into(),
+                true,
+            ));
             return;
         };
 
@@ -1524,27 +1617,52 @@ impl AppState {
             return;
         }
         let Some(path) = self.active_entry().map(|e| e.media.path.clone()) else {
-            self.toast_message = Some(("Selecciona un vídeo primero.".into(), true));
+            self.toast_message = Some((
+                ts!("Selecciona un vídeo primero.", "Select a video first.").into(),
+                true,
+            ));
             return;
         };
         let Some(target) = self.sync_target.clone() else {
             self.toast_message = Some((
-                "No hay subtítulo seleccionado para aplicar el desplazamiento.".into(),
+                ts!(
+                    "No hay subtítulo seleccionado para aplicar el desplazamiento.",
+                    "No subtitle selected to apply the offset to."
+                )
+                .into(),
                 true,
             ));
             return;
         };
         if self.sync_offset_ms == 0 {
-            self.toast_message = Some(("Offset actual es 0 ms; nada que aplicar.".into(), false));
+            self.toast_message = Some((
+                ts!(
+                    "Offset actual es 0 ms; nada que aplicar.",
+                    "The offset is 0 ms; nothing to apply."
+                )
+                .into(),
+                false,
+            ));
             return;
         }
         let Some(tools) = self.tools.clone() else {
-            self.toast_message = Some(("Esperando detección de herramientas...".into(), true));
+            self.toast_message = Some((
+                ts!(
+                    "Esperando detección de herramientas...",
+                    "Waiting for tool detection..."
+                )
+                .into(),
+                true,
+            ));
             return;
         };
         if matches!(target, SubtitleTarget::Internal { .. }) && !tools.ffmpeg.available {
             self.toast_message = Some((
-                "ffmpeg no está instalado; necesario para desplazar subtítulos internos.".into(),
+                ts!(
+                    "ffmpeg no está instalado; necesario para desplazar subtítulos internos.",
+                    "ffmpeg is not installed; it is needed to shift internal subtitles."
+                )
+                .into(),
                 true,
             ));
             return;
@@ -1577,7 +1695,12 @@ impl AppState {
                         } else {
                             std::fs::copy(sub_path, &bak)
                                 .map(|_| Some(bak))
-                                .map_err(|e| format!("no se pudo crear copia de seguridad: {e}"))
+                                .map_err(|e| {
+                                    tr!(
+                                        "no se pudo crear copia de seguridad: {e}",
+                                        "could not create a backup: {e}"
+                                    )
+                                })
                         }
                     } else {
                         Ok(None)
@@ -1587,8 +1710,11 @@ impl AppState {
                         Ok(backup) => {
                             shift_subtitle_file(sub_path, sub_path, offset_ms).map(|mut res| {
                                 if let Some(b) = backup {
-                                    res.log
-                                        .push_str(&format!(" Copia de seguridad: {}", b.display()));
+                                    res.log.push_str(&tr!(
+                                        " Copia de seguridad: {}",
+                                        " Backup: {}",
+                                        b.display()
+                                    ));
                                 }
                                 res
                             })
@@ -1631,7 +1757,11 @@ impl AppState {
         } else {
             if self.active_entry().is_none() {
                 self.toast_message = Some((
-                    "Selecciona un vídeo para abrir la vista previa.".into(),
+                    ts!(
+                        "Selecciona un vídeo para abrir la vista previa.",
+                        "Select a video to open the preview."
+                    )
+                    .into(),
                     true,
                 ));
                 return;
@@ -1700,8 +1830,13 @@ impl AppState {
             return;
         };
         if !tools.ffmpeg.available {
-            self.preview_error =
-                Some("ffmpeg no está instalado; no se puede mostrar la vista previa.".to_string());
+            self.preview_error = Some(
+                ts!(
+                    "ffmpeg no está instalado; no se puede mostrar la vista previa.",
+                    "ffmpeg is not installed; the preview cannot be shown."
+                )
+                .to_string(),
+            );
             self.preview_error_ms = Some(target_ms);
             return;
         }
@@ -1733,13 +1868,23 @@ impl AppState {
             return;
         };
         let Some(tools) = self.tools.clone() else {
-            self.preview_audio_msg =
-                Some(("Esperando detección de herramientas...".to_string(), true));
+            self.preview_audio_msg = Some((
+                ts!(
+                    "Esperando detección de herramientas...",
+                    "Waiting for tool detection..."
+                )
+                .to_string(),
+                true,
+            ));
             return;
         };
         if !tools.ffmpeg.available {
             self.preview_audio_msg = Some((
-                "ffmpeg no está disponible para el preview de audio.".to_string(),
+                ts!(
+                    "ffmpeg no está disponible para el preview de audio.",
+                    "ffmpeg is not available for the audio preview."
+                )
+                .to_string(),
                 true,
             ));
             return;
@@ -1747,7 +1892,14 @@ impl AppState {
         let audio_idx = self.sync_audio_stream_index;
         let start_ms = self.preview_ms;
         self.preview_audio_running = true;
-        self.preview_audio_msg = Some(("Preparando audio de 3 segundos...".to_string(), false));
+        self.preview_audio_msg = Some((
+            ts!(
+                "Preparando audio de 3 segundos...",
+                "Preparing 3 seconds of audio..."
+            )
+            .to_string(),
+            false,
+        ));
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = extract_short_audio_preview(&path, start_ms, 3000, audio_idx, &tools)
@@ -1842,11 +1994,16 @@ impl AppState {
     }
 
     pub fn parse_clip_range(&self) -> Result<(u64, u64), String> {
-        let start =
-            parse_timecode(&self.clip_in_text).map_err(|e| format!("Inicio inválido: {e}"))?;
-        let end = parse_timecode(&self.clip_out_text).map_err(|e| format!("Fin inválido: {e}"))?;
+        let start = parse_timecode(&self.clip_in_text)
+            .map_err(|e| tr!("Inicio inválido: {e}", "Invalid start: {e}"))?;
+        let end = parse_timecode(&self.clip_out_text)
+            .map_err(|e| tr!("Fin inválido: {e}", "Invalid end: {e}"))?;
         if end <= start {
-            return Err("El fin debe ser mayor que el inicio.".to_string());
+            return Err(ts!(
+                "El fin debe ser mayor que el inicio.",
+                "The end must come after the start."
+            )
+            .to_string());
         }
         Ok((start, end))
     }
@@ -1856,7 +2013,14 @@ impl AppState {
             return;
         }
         let Some(entry) = self.active_entry() else {
-            self.toast_message = Some(("Selecciona un vídeo para recortar.".into(), true));
+            self.toast_message = Some((
+                ts!(
+                    "Selecciona un vídeo para recortar.",
+                    "Select a video to clip."
+                )
+                .into(),
+                true,
+            ));
             return;
         };
         let (start_ms, end_ms) = match self.parse_clip_range() {
@@ -1868,16 +2032,34 @@ impl AppState {
         };
         let output_text = self.clip_output_path.trim().to_string();
         if output_text.is_empty() {
-            self.toast_message = Some(("Indica una ruta de salida para el clip.".into(), true));
+            self.toast_message = Some((
+                ts!(
+                    "Indica una ruta de salida para el clip.",
+                    "Enter an output path for the clip."
+                )
+                .into(),
+                true,
+            ));
             return;
         }
         let Some(tools) = self.tools.clone() else {
-            self.toast_message = Some(("Esperando detección de herramientas...".into(), true));
+            self.toast_message = Some((
+                ts!(
+                    "Esperando detección de herramientas...",
+                    "Waiting for tool detection..."
+                )
+                .into(),
+                true,
+            ));
             return;
         };
         if !tools.ffmpeg.available {
             self.toast_message = Some((
-                "ffmpeg no está instalado; necesario para exportar clips.".into(),
+                ts!(
+                    "ffmpeg no está instalado; necesario para exportar clips.",
+                    "ffmpeg is not installed; it is needed to export clips."
+                )
+                .into(),
                 true,
             ));
             return;
@@ -1896,7 +2078,7 @@ impl AppState {
         self.clip_cancel = Some(cancel.clone());
         self.clip_exporting = true;
         self.clip_progress = 0.0;
-        self.clip_stage = "Preparando exportación...".to_string();
+        self.clip_stage = ts!("Preparando exportación...", "Preparing export...").to_string();
         self.clip_last_outcome = None;
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -1919,7 +2101,8 @@ impl AppState {
     pub fn cancel_clip_export(&mut self) {
         if let Some(cancel) = &self.clip_cancel {
             cancel.store(true, Ordering::Relaxed);
-            self.clip_stage = "Cancelando de forma segura...".to_string();
+            self.clip_stage =
+                ts!("Cancelando de forma segura...", "Cancelling safely...").to_string();
         }
     }
 
@@ -1946,12 +2129,29 @@ impl AppState {
         match save_jellyfin_config(&cfg) {
             Ok(()) => {
                 self.jellyfin = cfg;
-                self.jellyfin_status = Some(("Configuración guardada.".to_string(), false));
-                self.toast_message = Some(("Configuración de Jellyfin guardada.".into(), false));
+                self.jellyfin_status = Some((
+                    ts!("Configuración guardada.", "Settings saved.").to_string(),
+                    false,
+                ));
+                self.toast_message = Some((
+                    ts!(
+                        "Configuración de Jellyfin guardada.",
+                        "Jellyfin settings saved."
+                    )
+                    .into(),
+                    false,
+                ));
             }
             Err(e) => {
-                self.jellyfin_status = Some((format!("No se pudo guardar: {e}"), true));
-                self.toast_message = Some((format!("Error guardando Jellyfin: {e}"), true));
+                self.jellyfin_status =
+                    Some((tr!("No se pudo guardar: {e}", "Could not save: {e}"), true));
+                self.toast_message = Some((
+                    tr!(
+                        "Error guardando Jellyfin: {e}",
+                        "Error saving Jellyfin settings: {e}"
+                    ),
+                    true,
+                ));
             }
         }
     }
@@ -1963,7 +2163,14 @@ impl AppState {
         let cfg = self.build_jellyfin_config_from_ui();
         self.jellyfin_busy = true;
         self.jellyfin_op_in_flight = Some(JellyfinOperation::Test);
-        self.jellyfin_status = Some(("Probando conexión con Jellyfin...".to_string(), false));
+        self.jellyfin_status = Some((
+            ts!(
+                "Probando conexión con Jellyfin...",
+                "Testing the Jellyfin connection..."
+            )
+            .to_string(),
+            false,
+        ));
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = test_connection(&cfg);
@@ -1980,13 +2187,24 @@ impl AppState {
         }
         let cfg = self.build_jellyfin_config_from_ui();
         if cfg.normalized_base_url().is_empty() {
-            self.jellyfin_status = Some(("La URL base de Jellyfin está vacía.".to_string(), true));
+            self.jellyfin_status = Some((
+                ts!(
+                    "La URL base de Jellyfin está vacía.",
+                    "The Jellyfin base URL is empty."
+                )
+                .to_string(),
+                true,
+            ));
             return;
         }
         self.jellyfin_busy = true;
         self.jellyfin_op_in_flight = Some(JellyfinOperation::Refresh);
         self.jellyfin_status = Some((
-            "Enviando orden de refresco a Jellyfin...".to_string(),
+            ts!(
+                "Enviando orden de refresco a Jellyfin...",
+                "Sending the refresh request to Jellyfin..."
+            )
+            .to_string(),
             false,
         ));
         let tx = self.tx.clone();
@@ -2010,7 +2228,11 @@ impl AppState {
         self.jellyfin_busy = true;
         self.jellyfin_op_in_flight = Some(JellyfinOperation::Refresh);
         self.jellyfin_status = Some((
-            "Refrescando biblioteca Jellyfin tras el lote...".to_string(),
+            ts!(
+                "Refrescando biblioteca Jellyfin tras el lote...",
+                "Refreshing the Jellyfin library after the batch..."
+            )
+            .to_string(),
             false,
         ));
         let tx = self.tx.clone();
@@ -2055,10 +2277,16 @@ impl AppState {
                         self.profiles.push(prof);
                         self.selected_profile_idx = self.profiles.len() - 1;
                         self.reevaluate_all_directplay();
-                        self.toast_message = Some((format!("Perfil '{name}' cargado."), false));
+                        self.toast_message = Some((
+                            tr!("Perfil '{name}' cargado.", "Profile '{name}' loaded."),
+                            false,
+                        ));
                     }
                     Err(e) => {
-                        self.toast_message = Some((format!("Error cargando perfil: {e}"), true));
+                        self.toast_message = Some((
+                            tr!("Error cargando perfil: {e}", "Error loading profile: {e}"),
+                            true,
+                        ));
                     }
                 },
                 BgEvent::RuleLoaded(res) => match res {
@@ -2067,10 +2295,16 @@ impl AppState {
                         self.rule_draft = RuleFormDraft::from_rule(&rule);
                         self.rule = rule;
                         self.plans_dirty = true;
-                        self.toast_message = Some((format!("Regla '{name}' cargada."), false));
+                        self.toast_message = Some((
+                            tr!("Regla '{name}' cargada.", "Rule '{name}' loaded."),
+                            false,
+                        ));
                     }
                     Err(e) => {
-                        self.toast_message = Some((format!("Error cargando regla: {e}"), true));
+                        self.toast_message = Some((
+                            tr!("Error cargando regla: {e}", "Error loading rule: {e}"),
+                            true,
+                        ));
                     }
                 },
                 BgEvent::ScanProgress(p) => {
@@ -2131,7 +2365,10 @@ impl AppState {
                                 reasons: vec![CompatReason {
                                     severity: CompatStatus::Unknown,
                                     category: ReasonCategory::Container,
-                                    message: format!("No se pudo leer el archivo: {err}"),
+                                    message: tr!(
+                                        "No se pudo leer el archivo: {err}",
+                                        "Could not read the file: {err}"
+                                    ),
                                 }],
                             };
                             mapped.push(FileEntry { media, report });
@@ -2222,12 +2459,24 @@ impl AppState {
                         .filter(|o| !o.succeeded && !o.cancelled)
                         .count();
                     self.remux_progress_text = if cancelled {
-                        format!("Cancelado ({ok} completados, originales intactos)")
+                        tr!(
+                            "Cancelado ({ok} completados, originales intactos)",
+                            "Cancelled ({ok} finished, originals untouched)"
+                        )
                     } else {
-                        format!(
+                        tr!(
                             "Lote terminado: {}, {}",
-                            crate::ui::count_of(ok, "correcto", "correctos"),
-                            crate::ui::count_of(fail, "fallo", "fallos")
+                            "Batch finished: {}, {}",
+                            crate::ui::count_of(
+                                ok,
+                                ts!("correcto", "done"),
+                                ts!("correctos", "done")
+                            ),
+                            crate::ui::count_of(
+                                fail,
+                                ts!("fallo", "failed"),
+                                ts!("fallos", "failed")
+                            )
                         )
                     };
                     self.remux_current_file.clear();
@@ -2324,8 +2573,10 @@ impl AppState {
                             Err(err) => {
                                 self.sync_auto_proposal = None;
                                 self.sync_auto_error = Some(err.clone());
-                                self.toast_message =
-                                    Some((format!("Auto-alineación falló: {err}"), true));
+                                self.toast_message = Some((
+                                    tr!("Auto-alineación falló: {err}", "Auto-align failed: {err}"),
+                                    true,
+                                ));
                             }
                         }
                     }
@@ -2364,7 +2615,10 @@ impl AppState {
                         Err(err) => {
                             self.sync_last_result = Some((err.clone(), true));
                             self.toast_message = Some((
-                                format!("Error aplicando offset ({target_key}): {err}"),
+                                tr!(
+                                    "Error aplicando offset ({target_key}): {err}",
+                                    "Error applying the offset ({target_key}): {err}"
+                                ),
                                 true,
                             ));
                         }
@@ -2401,8 +2655,11 @@ impl AppState {
                     self.preview_audio_running = false;
                     match result {
                         Ok(()) => {
-                            self.preview_audio_msg =
-                                Some(("Reproducción de 3s finalizada.".to_string(), false));
+                            self.preview_audio_msg = Some((
+                                ts!("Reproducción de 3s finalizada.", "3 s playback finished.")
+                                    .to_string(),
+                                false,
+                            ));
                         }
                         Err(err) => {
                             self.preview_audio_msg = Some((err, true));
@@ -2424,18 +2681,18 @@ impl AppState {
                         self.clip_progress
                     };
                     let msg = if outcome.succeeded {
-                        format!(
+                        tr!(
                             "Clip exportado: {} ({})",
+                            "Clip exported: {} ({})",
                             outcome.output_path.display(),
                             muxdesk_core::format_bytes(outcome.size_bytes)
                         )
                     } else if outcome.cancelled {
-                        "Exportación de clip cancelada.".to_string()
+                        ts!("Exportación de clip cancelada.", "Clip export cancelled.").to_string()
                     } else {
-                        outcome
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "Error exportando clip.".to_string())
+                        outcome.error.clone().unwrap_or_else(|| {
+                            ts!("Error exportando clip.", "Error exporting the clip.").to_string()
+                        })
                     };
                     self.toast_message = Some((msg, !outcome.succeeded && !outcome.cancelled));
                     let succeeded = outcome.succeeded;

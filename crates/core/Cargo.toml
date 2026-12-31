@@ -13,3 +13,4 @@ walkdir.workspace = true
 rayon.workspace = true
 dirs.workspace = true
 fs2 = "0.4"
+sys-locale = "0.3"

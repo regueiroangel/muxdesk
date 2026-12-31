@@ -3,6 +3,7 @@ use crate::ui::muted_note;
 use crate::ui::waveform_sync::{draw_audio_selector, draw_subtitle_selector};
 use eframe::egui::{self, Align, Color32, ColorImage, Layout, RichText, Stroke};
 use muxdesk_core::format_timecode;
+use muxdesk_core::{tr, ts};
 use tokito_ui::Tokens;
 use tokito_ui::components::{
     ActionSize, ActionVariant, Button, Control, Dialog, DialogSize, FieldSize, SliderOptions,
@@ -23,7 +24,7 @@ pub fn show_preview_modal(ui: &mut egui::Ui, state: &mut AppState) {
     let ctx = ui.ctx().clone();
     let t = tokito_ui::theme::tokens(&ctx);
     let mut open = state.show_preview;
-    let out = Dialog::new("preview_dialog", "Vista previa")
+    let out = Dialog::new("preview_dialog", ts!("Vista previa", "Preview"))
         .labels(crate::ui::dialog_labels())
         .size(DialogSize::Xl)
         .open(&mut open)
@@ -68,9 +69,12 @@ fn show_preview_contents(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
     let Some(entry) = state.active_entry() else {
         ui.add(
             egui::Label::new(
-                RichText::new("Selecciona un vídeo para abrir la vista previa.")
-                    .size(t.typography.body)
-                    .color(t.colors.muted_foreground),
+                RichText::new(ts!(
+                    "Selecciona un vídeo para abrir la vista previa.",
+                    "Select a video to open the preview."
+                ))
+                .size(t.typography.body)
+                .color(t.colors.muted_foreground),
             )
             .wrap(),
         );
@@ -102,7 +106,7 @@ fn show_preview_contents(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
         );
         if state.preview_in_flight {
             ui.label(
-                RichText::new("Extrayendo fotograma…")
+                RichText::new(ts!("Extrayendo fotograma…", "Extracting frame…"))
                     .size(t.typography.small)
                     .color(t.colors.muted_foreground),
             );
@@ -155,11 +159,22 @@ fn show_preview_contents(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         if let Some(err) = state.preview_error.clone() {
-                            format!("No se pudo extraer el fotograma: {err}")
+                            tr!(
+                                "No se pudo extraer el fotograma: {err}",
+                                "Could not extract the frame: {err}"
+                            )
                         } else if state.tools.is_none() {
-                            "Esperando detección de herramientas…".to_string()
+                            ts!(
+                                "Esperando detección de herramientas…",
+                                "Waiting for tool detection…"
+                            )
+                            .to_string()
                         } else {
-                            "Extrayendo fotograma en segundo plano…".to_string()
+                            ts!(
+                                "Extrayendo fotograma en segundo plano…",
+                                "Extracting frame in the background…"
+                            )
+                            .to_string()
                         },
                         egui::FontId::proportional(t.typography.small),
                         if state.preview_error.is_some() {
@@ -215,7 +230,11 @@ fn show_preview_contents(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
     if state.preview_frame_tex.is_some()
         && let Some(err) = state.preview_error.clone()
     {
-        muted_note(ui, t, &format!("Último fotograma falló: {err}"));
+        muted_note(
+            ui,
+            t,
+            &tr!("Último fotograma falló: {err}", "Last frame failed: {err}"),
+        );
     }
 
     ui.add_space(4.0);
@@ -226,8 +245,11 @@ fn show_preview_contents(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
         ui,
         t,
         SliderOptions::new(
-            Control::new(egui::Id::unique("preview_timeline"), "Posición en el vídeo")
-                .size(FieldSize::Small),
+            Control::new(
+                egui::Id::unique("preview_timeline"),
+                ts!("Posición en el vídeo", "Position in the video"),
+            )
+            .size(FieldSize::Small),
             0.0..=duration.max(1) as f64,
         )
         .step(100.0),
@@ -269,19 +291,19 @@ fn show_preview_contents(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
                 .is_some_and(|tool| tool.ffmpeg.available);
         if state.preview_audio_running {
             ui.label(
-                RichText::new("Reproduciendo 3 s…")
+                RichText::new(ts!("Reproduciendo 3 s…", "Playing 3 s…"))
                     .size(t.typography.small)
                     .color(t.colors.muted_foreground),
             );
         } else {
-            let listen = Button::new("Escuchar 3 s")
+            let listen = Button::new(ts!("Escuchar 3 s", "Listen to 3 s"))
                 .variant(ActionVariant::Secondary)
                 .size(ActionSize::Sm)
                 .leading_icon(ph::SPEAKER_HIGH)
                 .disabled(!can_listen)
                 .show(ui, t);
             if !can_listen {
-                let _ = listen.tooltip(t, "Requiere ffmpeg disponible");
+                let _ = listen.tooltip(t, ts!("Requiere ffmpeg disponible", "Needs ffmpeg"));
             } else if listen.clicked() {
                 audio_preview_action = true;
             }
@@ -318,7 +340,7 @@ fn show_preview_contents(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
         draw_audio_selector(ui, state, 180.0);
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Subtítulo")
+            RichText::new(ts!("Subtítulo", "Subtitle"))
                 .size(t.typography.small)
                 .color(t.colors.subtle_foreground),
         );
@@ -335,22 +357,34 @@ fn show_preview_contents(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
     let mut go_to_clip = false;
     crate::ui::control_row(ui, t.sizes.control_sm, true, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        if Button::new("Inicio (I)")
+        if Button::new(ts!("Inicio (I)", "Start (I)"))
             .variant(ActionVariant::Secondary)
             .size(ActionSize::Sm)
             .leading_icon(ph::ARROW_LINE_LEFT)
             .show(ui, t)
-            .tooltip(t, "Marca el inicio del clip en el tiempo actual (tecla I)")
+            .tooltip(
+                t,
+                ts!(
+                    "Marca el inicio del clip en el tiempo actual (tecla I)",
+                    "Set the clip start at the current time (I key)"
+                ),
+            )
             .clicked()
         {
             set_in = Some(state.preview_ms);
         }
-        if Button::new("Fin (O)")
+        if Button::new(ts!("Fin (O)", "End (O)"))
             .variant(ActionVariant::Secondary)
             .size(ActionSize::Sm)
             .leading_icon(ph::ARROW_LINE_RIGHT)
             .show(ui, t)
-            .tooltip(t, "Marca el fin del clip en el tiempo actual (tecla O)")
+            .tooltip(
+                t,
+                ts!(
+                    "Marca el fin del clip en el tiempo actual (tecla O)",
+                    "Set the clip end at the current time (O key)"
+                ),
+            )
             .clicked()
         {
             set_out = Some(state.preview_ms);
@@ -373,12 +407,16 @@ fn show_preview_contents(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
             && b > a
         {
             ui.label(
-                RichText::new(format!("Clip de {:.1} s", (b - a) as f64 / 1000.0))
-                    .size(t.typography.small)
-                    .color(t.colors.subtle_foreground),
+                RichText::new(tr!(
+                    "Clip de {:.1} s",
+                    "{:.1} s clip",
+                    (b - a) as f64 / 1000.0
+                ))
+                .size(t.typography.small)
+                .color(t.colors.subtle_foreground),
             );
         }
-        go_to_clip = Button::new("Exportar clip…")
+        go_to_clip = Button::new(ts!("Exportar clip…", "Export clip…"))
             .size(ActionSize::Sm)
             .leading_icon(ph::SCISSORS)
             .show(ui, t)

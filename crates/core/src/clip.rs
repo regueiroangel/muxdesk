@@ -1,9 +1,10 @@
 use crate::tools::ToolAvailability;
+use crate::{tr, ts};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,7 +29,7 @@ pub enum ClipPreset {
 impl ClipPreset {
     pub fn label(self) -> &'static str {
         match self {
-            Self::LosslessCopy => "Copia sin pérdida",
+            Self::LosslessCopy => ts!("Copia sin pérdida", "Lossless copy"),
             Self::Discord10Mb => "Discord (<10 MB)",
             Self::Shorts9x16 => "Shorts 9:16",
             Self::H264VaapiSafe => "H.264 compatible",
@@ -261,7 +262,11 @@ pub fn export_clip(
         return fail(
             String::new(),
             String::new(),
-            "El rango del clip es inválido: end_ms debe ser mayor que start_ms.".to_string(),
+            ts!(
+                "El rango del clip es inválido: end_ms debe ser mayor que start_ms.",
+                "Invalid clip range: the end must come after the start."
+            )
+            .to_string(),
             false,
         );
     }
@@ -269,7 +274,11 @@ pub fn export_clip(
         return fail(
             String::new(),
             String::new(),
-            "ffmpeg no está disponible en el sistema.".to_string(),
+            ts!(
+                "ffmpeg no está disponible en el sistema.",
+                "ffmpeg is not available on this system."
+            )
+            .to_string(),
             false,
         );
     }
@@ -277,8 +286,9 @@ pub fn export_clip(
         return fail(
             String::new(),
             String::new(),
-            format!(
+            tr!(
                 "el vídeo de origen no existe: {}",
+                "source video does not exist: {}",
                 req.source_path.display()
             ),
             false,
@@ -288,7 +298,11 @@ pub fn export_clip(
         return fail(
             String::new(),
             String::new(),
-            "la ruta de salida del clip no puede ser el archivo de origen.".to_string(),
+            ts!(
+                "la ruta de salida del clip no puede ser el archivo de origen.",
+                "the clip output path cannot be the source file."
+            )
+            .to_string(),
             false,
         );
     }
@@ -296,8 +310,9 @@ pub fn export_clip(
         return fail(
             String::new(),
             String::new(),
-            format!(
+            tr!(
                 "el archivo de salida ya existe y no se sobrescribirá: {}",
+                "output file already exists and will not be overwritten: {}",
                 req.output_path.display()
             ),
             false,
@@ -310,8 +325,9 @@ pub fn export_clip(
         return fail(
             String::new(),
             String::new(),
-            format!(
+            tr!(
                 "no se pudo crear el directorio destino {}: {e}",
+                "could not create output directory {}: {e}",
                 parent.display()
             ),
             false,
@@ -321,7 +337,11 @@ pub fn export_clip(
         return fail(
             String::new(),
             String::new(),
-            "Operación cancelada por el usuario.".to_string(),
+            ts!(
+                "Operación cancelada por el usuario.",
+                "Cancelled by the user."
+            )
+            .to_string(),
             true,
         );
     }
@@ -353,7 +373,14 @@ pub fn export_clip(
     let mut command_preview = format!("{} {}", ffmpeg.display(), shell_preview(&args));
 
     if let Some(cb) = on_progress {
-        cb(0.0, &format!("Exportando clip ({})...", req.preset.label()));
+        cb(
+            0.0,
+            &tr!(
+                "Exportando clip ({})...",
+                "Exporting clip ({})...",
+                req.preset.label()
+            ),
+        );
     }
 
     let mut result = run_ffmpeg(
@@ -372,7 +399,11 @@ pub fn export_clip(
             return fail(
                 command_preview,
                 result.log,
-                "Operación cancelada por el usuario.".to_string(),
+                ts!(
+                    "Operación cancelada por el usuario.",
+                    "Cancelled by the user."
+                )
+                .to_string(),
                 true,
             );
         }
@@ -393,7 +424,11 @@ pub fn export_clip(
         return fail(
             command_preview,
             result.log,
-            "Operación cancelada por el usuario.".to_string(),
+            ts!(
+                "Operación cancelada por el usuario.",
+                "Cancelled by the user."
+            )
+            .to_string(),
             true,
         );
     }
@@ -402,12 +437,16 @@ pub fn export_clip(
         let _ = fs::remove_file(&temp_output);
         let detail = result.log.lines().last().unwrap_or("").trim().to_string();
         let message = if detail.is_empty() {
-            format!(
+            tr!(
                 "ffmpeg falló al exportar el clip (exit={:?}).",
+                "ffmpeg failed to export the clip (exit={:?}).",
                 result.exit_code
             )
         } else {
-            format!("ffmpeg falló al exportar el clip: {detail}")
+            tr!(
+                "ffmpeg falló al exportar el clip: {detail}",
+                "ffmpeg failed to export the clip: {detail}"
+            )
         };
         return fail(command_preview, result.log, message, false);
     }
@@ -420,7 +459,11 @@ pub fn export_clip(
             return fail(
                 command_preview,
                 result.log,
-                "El archivo de clip generado está vacío (0 bytes).".to_string(),
+                ts!(
+                    "El archivo de clip generado está vacío (0 bytes).",
+                    "The exported clip is empty (0 bytes)."
+                )
+                .to_string(),
                 false,
             );
         }
@@ -429,7 +472,10 @@ pub fn export_clip(
             return fail(
                 command_preview,
                 result.log,
-                format!("No se encontró el archivo temporal generado: {e}"),
+                tr!(
+                    "No se encontró el archivo temporal generado: {e}",
+                    "The temporary output file was not found: {e}"
+                ),
                 false,
             );
         }
@@ -440,7 +486,11 @@ pub fn export_clip(
         return fail(
             command_preview,
             result.log,
-            "Operación cancelada por el usuario.".to_string(),
+            ts!(
+                "Operación cancelada por el usuario.",
+                "Cancelled by the user."
+            )
+            .to_string(),
             true,
         );
     }
@@ -453,7 +503,7 @@ pub fn export_clip(
     let size_bytes = fs::metadata(&req.output_path).map(|m| m.len()).unwrap_or(0);
 
     if let Some(cb) = on_progress {
-        cb(1.0, "Clip exportado");
+        cb(1.0, ts!("Clip exportado", "Clip exported"));
     }
 
     ClipOutcome {
@@ -484,7 +534,7 @@ fn run_ffmpeg(
     duration_ms: u64,
     _temp_output: &Path,
 ) -> RunResult {
-    let mut child = match Command::new(ffmpeg)
+    let mut child = match crate::tools::command(ffmpeg)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -497,7 +547,11 @@ fn run_ffmpeg(
                 succeeded: false,
                 cancelled: false,
                 exit_code: None,
-                log: format!("No se pudo lanzar {}: {e}", ffmpeg.display()),
+                log: tr!(
+                    "No se pudo lanzar {}: {e}",
+                    "Could not start {}: {e}",
+                    ffmpeg.display()
+                ),
             };
         }
     };
@@ -528,7 +582,11 @@ fn run_ffmpeg(
                         if let Some(cb) = on_progress {
                             cb(
                                 frac,
-                                &format!("Exportando {}%", (frac * 100.0).round() as u32),
+                                &tr!(
+                                    "Exportando {}%",
+                                    "Exporting {}%",
+                                    (frac * 100.0).round() as u32
+                                ),
                             );
                         }
                     } else if !is_progress_key(&line) {
@@ -614,8 +672,9 @@ where
             let _ = fs::remove_file(temp_output);
             Ok(())
         }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!(
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(tr!(
             "el archivo de salida ya existe y no se sobrescribirá: {}",
+            "output file already exists and will not be overwritten: {}",
             output_path.display()
         )),
         Err(_) => publish_clip_output_copy(temp_output, output_path),
@@ -629,12 +688,16 @@ fn publish_clip_output_copy(temp_output: &Path, output_path: &Path) -> Result<()
         .open(output_path)
         .map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
-                format!(
+                tr!(
                     "el archivo de salida ya existe y no se sobrescribirá: {}",
+                    "output file already exists and will not be overwritten: {}",
                     output_path.display()
                 )
             } else {
-                format!("No se pudo crear el destino del clip sin sobrescribir: {e}")
+                tr!(
+                    "No se pudo crear el destino del clip sin sobrescribir: {e}",
+                    "Could not create the clip without overwriting: {e}"
+                )
             }
         })?;
     let copy_result = (|| -> io::Result<()> {
@@ -646,8 +709,9 @@ fn publish_clip_output_copy(temp_output: &Path, output_path: &Path) -> Result<()
     drop(destination);
     if let Err(e) = copy_result {
         let _ = fs::remove_file(output_path);
-        return Err(format!(
-            "No se pudo copiar el clip al destino sin usar hard links: {e}"
+        return Err(tr!(
+            "No se pudo copiar el clip al destino sin usar hard links: {e}",
+            "Could not copy the clip to its destination: {e}"
         ));
     }
     let _ = fs::remove_file(temp_output);

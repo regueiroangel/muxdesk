@@ -1,6 +1,7 @@
 use crate::state::AppState;
 use crate::ui::elide_middle;
 use eframe::egui::{self, Align, Layout, RichText};
+use muxdesk_core::{i18n::Lang, ts};
 use tokito_ui::components::{
     ActionSize, ActionVariant, Button, DropdownMenu, MenuItem, TooltipExt,
 };
@@ -13,6 +14,7 @@ enum MenuAction {
     LoadRule,
     SaveRule,
     Jellyfin,
+    Language(Lang),
 }
 
 pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
@@ -34,11 +36,17 @@ pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
 
                 // The empty state has its own button for this.
                 if state.current_folder.is_some() || !state.entries.is_empty() {
-                    let open = Button::new("Abrir carpeta")
+                    let open = Button::new(ts!("Abrir carpeta", "Open folder"))
                         .leading_icon(ph::FOLDER_OPEN)
                         .variant(ActionVariant::Secondary)
                         .show(ui, &t)
-                        .tooltip(&t, "Abrir una carpeta de vídeos (Ctrl+O)");
+                        .tooltip(
+                            &t,
+                            ts!(
+                                "Abrir una carpeta de vídeos (Ctrl+O)",
+                                "Open a folder of videos (Ctrl+O)"
+                            ),
+                        );
                     if open.clicked() {
                         state.start_folder_picker();
                     }
@@ -81,15 +89,15 @@ pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
                     let trigger = Button::icon(ph::DOTS_THREE)
                         .variant(ActionVariant::Ghost)
                         .size(ActionSize::Icon)
-                        .name("Más opciones")
+                        .name(ts!("Más opciones", "More options"))
                         .show(ui, &t)
-                        .tooltip(&t, "Más opciones");
+                        .tooltip(&t, ts!("Más opciones", "More options"));
                     let out = DropdownMenu::new("topbar_overflow")
-                        .label("Más opciones")
+                        .label(ts!("Más opciones", "More options"))
                         .show(&trigger, &t, |m| {
                             let mut action = None;
                             if m.item(
-                                MenuItem::new("Refrescar")
+                                MenuItem::new(ts!("Refrescar", "Refresh"))
                                     .icon(ph::ARROWS_CLOCKWISE)
                                     .shortcut("F5"),
                             )
@@ -97,27 +105,49 @@ pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
                             {
                                 action = Some(MenuAction::Refresh);
                             }
-                            if m.item(MenuItem::new("Añadir perfil").icon(ph::FILE_PLUS))
-                                .clicked()
+                            if m.item(
+                                MenuItem::new(ts!("Añadir perfil", "Add profile"))
+                                    .icon(ph::FILE_PLUS),
+                            )
+                            .clicked()
                             {
                                 action = Some(MenuAction::AddProfile);
                             }
                             m.separator();
-                            if m.item(MenuItem::new("Cargar regla").icon(ph::FOLDER_OPEN))
-                                .clicked()
+                            if m.item(
+                                MenuItem::new(ts!("Cargar regla", "Load rule"))
+                                    .icon(ph::FOLDER_OPEN),
+                            )
+                            .clicked()
                             {
                                 action = Some(MenuAction::LoadRule);
                             }
-                            if m.item(MenuItem::new("Guardar regla").icon(ph::FLOPPY_DISK))
-                                .clicked()
+                            if m.item(
+                                MenuItem::new(ts!("Guardar regla", "Save rule"))
+                                    .icon(ph::FLOPPY_DISK),
+                            )
+                            .clicked()
                             {
                                 action = Some(MenuAction::SaveRule);
                             }
                             m.separator();
-                            if m.item(MenuItem::new("Ajustes de Jellyfin").icon(ph::GEAR_SIX))
-                                .clicked()
+                            if m.item(
+                                MenuItem::new(ts!("Ajustes de Jellyfin", "Jellyfin settings"))
+                                    .icon(ph::GEAR_SIX),
+                            )
+                            .clicked()
                             {
                                 action = Some(MenuAction::Jellyfin);
+                            }
+                            m.separator();
+                            for lang in Lang::ALL {
+                                let mut item = MenuItem::new(lang.native_name());
+                                if lang == muxdesk_core::i18n::lang() {
+                                    item = item.icon(ph::CHECK);
+                                }
+                                if m.item(item).clicked() {
+                                    action = Some(MenuAction::Language(lang));
+                                }
                             }
                             action
                         });
@@ -132,6 +162,7 @@ pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
                             MenuAction::LoadRule => state.start_load_rule_dialog(),
                             MenuAction::SaveRule => state.save_rule_dialog(),
                             MenuAction::Jellyfin => state.show_jellyfin_dialog = true,
+                            MenuAction::Language(lang) => state.set_language(lang),
                         }
                     }
                     if state.current_folder.is_some() {
@@ -139,9 +170,9 @@ pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
                             let clear = Button::icon(ph::X)
                                 .size(ActionSize::IconSm)
                                 .variant(ActionVariant::Ghost)
-                                .name("Limpiar búsqueda")
+                                .name(ts!("Limpiar búsqueda", "Clear search"))
                                 .show(ui, &t)
-                                .tooltip(&t, "Limpiar búsqueda");
+                                .tooltip(&t, ts!("Limpiar búsqueda", "Clear search"));
                             if clear.clicked() {
                                 state.search_query.clear();
                             }
@@ -153,10 +184,19 @@ pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
                             &t,
                             "topbar_search",
                             &mut state.search_query,
-                            "Buscar por nombre, códec o idioma",
+                            ts!(
+                                "Buscar por nombre, códec o idioma",
+                                "Search by name, codec or language"
+                            ),
                             search_w,
                         )
-                        .tooltip(&t, "Filtrar por nombre, códec o idioma (Ctrl+F)");
+                        .tooltip(
+                            &t,
+                            ts!(
+                                "Filtrar por nombre, códec o idioma (Ctrl+F)",
+                                "Filter by name, codec or language (Ctrl+F)"
+                            ),
+                        );
                         if state.focus_search {
                             search.request_focus();
                             state.focus_search = false;

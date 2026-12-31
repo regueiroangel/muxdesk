@@ -9,7 +9,6 @@ use crate::model::{
 use serde::Deserialize;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::time::UNIX_EPOCH;
 
 /// Inspect a single media file using native pure-Rust container parsers (MKV/WebM/MP4/MOV),
@@ -124,18 +123,20 @@ pub fn probe_with_ffprobe(
     size_bytes: u64,
     mtime_secs: i64,
 ) -> Result<MediaFile, String> {
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("failed to run ffprobe: {e}"))?;
+    let output = crate::tools::command(
+        crate::tools::find_in_path("ffprobe").unwrap_or_else(|| "ffprobe".into()),
+    )
+    .args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ])
+    .arg(path)
+    .output()
+    .map_err(|e| format!("failed to run ffprobe: {e}"))?;
 
     if !output.status.success() {
         return Err(format!("ffprobe exited with status {}", output.status));

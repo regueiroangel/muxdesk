@@ -1,3 +1,4 @@
+use crate::{tr, ts};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,8 +24,9 @@ pub(crate) fn build_backup_path(source: &Path) -> Result<PathBuf, String> {
             return Ok(candidate);
         }
     }
-    Err(format!(
+    Err(tr!(
         "no se pudo crear una ruta de copia de seguridad libre para {} tras 1000 intentos",
+        "could not find a free backup path for {} after 1000 attempts",
         source.display()
     ))
 }
@@ -36,11 +38,20 @@ fn replacement_marker_path(backup: &Path) -> PathBuf {
 }
 
 fn fingerprint(path: &Path) -> Result<FileFingerprint, String> {
-    let meta = fs::metadata(path)
-        .map_err(|e| format!("no se pudo leer metadatos de {}: {e}", path.display()))?;
-    let modified = meta
-        .modified()
-        .map_err(|e| format!("no se pudo leer mtime de {}: {e}", path.display()))?;
+    let meta = fs::metadata(path).map_err(|e| {
+        tr!(
+            "no se pudo leer metadatos de {}: {e}",
+            "could not read metadata of {}: {e}",
+            path.display()
+        )
+    })?;
+    let modified = meta.modified().map_err(|e| {
+        tr!(
+            "no se pudo leer mtime de {}: {e}",
+            "could not read mtime of {}: {e}",
+            path.display()
+        )
+    })?;
     let since_epoch = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
     Ok(FileFingerprint {
         size: meta.len(),
@@ -52,8 +63,12 @@ fn fingerprint(path: &Path) -> Result<FileFingerprint, String> {
 fn write_marker(backup: &Path, fp: FileFingerprint) -> Result<(), String> {
     let marker = replacement_marker_path(backup);
     let content = format!("{} {} {}\n", fp.size, fp.mtime_secs, fp.mtime_nanos);
-    fs::write(&marker, content)
-        .map_err(|e| format!("no se pudo guardar la huella del reemplazo: {e}"))
+    fs::write(&marker, content).map_err(|e| {
+        tr!(
+            "no se pudo guardar la huella del reemplazo: {e}",
+            "could not save the replacement fingerprint: {e}"
+        )
+    })
 }
 
 fn read_marker(backup: &Path) -> Result<Option<FileFingerprint>, String> {
@@ -62,8 +77,9 @@ fn read_marker(backup: &Path) -> Result<Option<FileFingerprint>, String> {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            return Err(format!(
+            return Err(tr!(
                 "no se pudo leer la huella del reemplazo {}: {e}",
+                "could not read the replacement fingerprint {}: {e}",
                 marker.display()
             ));
         }
@@ -79,9 +95,13 @@ fn read_marker(backup: &Path) -> Result<Option<FileFingerprint>, String> {
             mtime_nanos,
         })
     })();
-    parsed
-        .map(Some)
-        .ok_or_else(|| format!("huella de reemplazo corrupta en {}", marker.display()))
+    parsed.map(Some).ok_or_else(|| {
+        tr!(
+            "huella de reemplazo corrupta en {}",
+            "corrupt replacement fingerprint in {}",
+            marker.display()
+        )
+    })
 }
 
 fn undo_install(original: &Path, backup: &Path, temp_output: &Path) {
@@ -91,22 +111,41 @@ fn undo_install(original: &Path, backup: &Path, temp_output: &Path) {
     let _ = fs::rename(backup, original);
 }
 
+/// Give the new file the permissions and, when allowed, the owner of the original,
+/// so a media server keeps reading it. Best effort: the content matters more.
+fn copy_access(original: &Path, new_file: &Path) {
+    let Ok(meta) = fs::metadata(original) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = std::os::unix::fs::chown(new_file, Some(meta.uid()), Some(meta.gid()));
+    }
+    let _ = fs::set_permissions(new_file, meta.permissions());
+}
+
 pub(crate) fn safe_replace_file(
     original: &Path,
     temp_output: &Path,
     keep_backup: bool,
 ) -> Result<Option<PathBuf>, String> {
     let backup = build_backup_path(original)?;
+    copy_access(original, temp_output);
     fs::rename(original, &backup).map_err(|e| {
-        format!(
+        tr!(
             "no se pudo mover el original a backup {}: {e}",
+            "could not move the original to backup {}: {e}",
             backup.display()
         )
     })?;
 
     if let Err(e) = fs::rename(temp_output, original) {
         let _ = fs::rename(&backup, original);
-        return Err(format!("no se pudo instalar el archivo nuevo: {e}"));
+        return Err(tr!(
+            "no se pudo instalar el archivo nuevo: {e}",
+            "could not install the new file: {e}"
+        ));
     }
 
     if keep_backup {
@@ -132,36 +171,44 @@ pub(crate) fn safe_replace_file(
 
 pub(crate) fn rollback_backup(original: &Path, backup: &Path) -> Result<(), String> {
     if !backup.exists() {
-        return Err(format!(
+        return Err(tr!(
             "no existe copia de seguridad en {}",
+            "no backup exists at {}",
             backup.display()
         ));
     }
     if original.exists() {
         let expected = read_marker(backup)?.ok_or_else(|| {
-            format!(
-                "no se encontró la huella del remux para {}; no se puede verificar si el archivo actual cambió y se rechaza el rollback",
+            tr!(
+                "no se encontró la huella del remux para {}; no se puede verificar si el archivo actual cambió y se rechaza el rollback", "no remux fingerprint found for {}; cannot verify whether the current file changed, so the rollback is refused",
                 backup.display()
             )
         })?;
         let actual = fingerprint(original)?;
         if actual != expected {
             return Err(
-                "el archivo actual cambió después del remux; rollback rechazado para no borrar cambios"
+                ts!("el archivo actual cambió después del remux; rollback rechazado para no borrar cambios", "the current file changed after the remux; rollback refused so no changes are lost")
                     .to_string(),
             );
         }
     }
     let discarded = crate::remux::build_temp_path(original);
     if original.exists() {
-        fs::rename(original, &discarded)
-            .map_err(|e| format!("no se pudo apartar el archivo actual: {e}"))?;
+        fs::rename(original, &discarded).map_err(|e| {
+            tr!(
+                "no se pudo apartar el archivo actual: {e}",
+                "could not move the current file aside: {e}"
+            )
+        })?;
     }
     if let Err(e) = fs::rename(backup, original) {
         if discarded.exists() {
             let _ = fs::rename(&discarded, original);
         }
-        return Err(format!("no se pudo restaurar el backup: {e}"));
+        return Err(tr!(
+            "no se pudo restaurar el backup: {e}",
+            "could not restore the backup: {e}"
+        ));
     }
     if discarded.exists() {
         let _ = fs::remove_file(&discarded);

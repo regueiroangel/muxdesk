@@ -1,3 +1,7 @@
+// No console window behind the app on Windows release builds.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use muxdesk_core::ts;
 mod state;
 mod ui;
 
@@ -206,14 +210,14 @@ impl MuxdeskApp {
                     }
                     .to_string();
                     let tabs = [
-                        c::TabDef::new("detail", "Detalles"),
-                        c::TabDef::new("batch", "Limpiar pistas"),
+                        c::TabDef::new("detail", ts!("Detalles", "Details")),
+                        c::TabDef::new("batch", ts!("Limpiar pistas", "Clean tracks")),
                         c::TabDef::new("clip", "Clip"),
                     ];
                     let _ = c::Tabs::new(ui, "right_panel_tabs")
                         .variant(c::TabsVariant::Default)
                         .size(c::TabsSize::Sm)
-                        .accessible_label("Panel de archivo")
+                        .accessible_label(ts!("Panel de archivo", "File panel"))
                         .show(ui, &t, &tabs, &mut active, |ui, id| match id {
                             "detail" => ui::detail::show_inspector(ui, &mut self.state),
                             "batch" => ui::batch::show_batch_editor(ui, &mut self.state),
@@ -251,7 +255,7 @@ impl MuxdeskApp {
             &t,
             "muxdesk_toasts",
             &mut self.state.toasts,
-            Toaster::new("Notificaciones"),
+            Toaster::new(ts!("Notificaciones", "Notifications")),
         );
     }
 }
@@ -283,8 +287,17 @@ fn main() -> eframe::Result<()> {
     let initial_folder = std::env::args().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("muxdesk — Taller de medios sin pérdida")
-            .with_icon(egui::IconData::default())
+            .with_title(ts!(
+                "muxdesk — Taller de medios sin pérdida",
+                "muxdesk — Lossless media workshop"
+            ))
+            .with_app_id("muxdesk")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../../../assets/icon/muxdesk-512.png"
+                ))
+                .unwrap_or_default(),
+            )
             .with_inner_size([1380.0, 840.0])
             .with_min_inner_size([920.0, 560.0]),
         ..Default::default()

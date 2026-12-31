@@ -2,6 +2,7 @@ use crate::state::{AppState, SubtitleTarget, SyncDragMode};
 use crate::ui::muted_note;
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, StrokeKind};
 use muxdesk_core::format_duration;
+use muxdesk_core::{tr, ts};
 use std::sync::atomic::Ordering;
 use tokito_ui::Tokens;
 use tokito_ui::components::{
@@ -45,7 +46,7 @@ pub fn draw_audio_selector(ui: &mut egui::Ui, state: &mut AppState, width: f32) 
         None => Vec::new(),
     };
     if labels.is_empty() {
-        muted_note(ui, &t, "Sin pistas de audio");
+        muted_note(ui, &t, ts!("Sin pistas de audio", "No audio tracks"));
         return;
     }
     let current_idx = (state.sync_audio_stream_index as usize).min(labels.len().saturating_sub(1));
@@ -78,7 +79,11 @@ pub fn draw_subtitle_selector(ui: &mut egui::Ui, state: &mut AppState, width: f3
                 .as_deref()
                 .map(|t| format!(", {t}"))
                 .unwrap_or_default();
-            let bitmap = if s.is_bitmap { " (de imagen)" } else { "" };
+            let bitmap = if s.is_bitmap {
+                ts!(" (de imagen)", " (image-based)")
+            } else {
+                ""
+            };
             labels.push(format!(
                 "{}. {}{bitmap}{title}",
                 s.stream_index + 1,
@@ -89,8 +94,9 @@ pub fn draw_subtitle_selector(ui: &mut egui::Ui, state: &mut AppState, width: f3
             });
         }
         for ext in &entry.media.external_subtitles {
-            labels.push(format!(
+            labels.push(tr!(
                 "{}, en {}",
+                "{}, in {}",
                 muxdesk_core::language_name(&ext.detected_language),
                 ext.file_name
             ));
@@ -100,13 +106,20 @@ pub fn draw_subtitle_selector(ui: &mut egui::Ui, state: &mut AppState, width: f3
         }
     }
     if labels.is_empty() {
-        muted_note(ui, &t, "Sin subtítulos internos ni externos emparejados");
+        muted_note(
+            ui,
+            &t,
+            ts!(
+                "Sin subtítulos internos ni externos emparejados",
+                "No internal or matching external subtitles"
+            ),
+        );
         return;
     }
     let mut selected = state.sync_target.clone();
     let resp = Select::new("muxdesk_subtitle_target_combo", &mut selected)
-        .label("Subtítulo")
-        .placeholder("Selecciona subtítulo…")
+        .label(ts!("Subtítulo", "Subtitle"))
+        .placeholder(ts!("Selecciona subtítulo…", "Choose a subtitle…"))
         .size(PickerSize::Sm)
         .width(width)
         .show(ui, &t, |s| {
@@ -130,8 +143,11 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new("Selecciona un vídeo para sincronizar sus subtítulos.")
-                    .color(t.colors.muted_foreground),
+                RichText::new(ts!(
+                    "Selecciona un vídeo para sincronizar sus subtítulos.",
+                    "Select a video to sync its subtitles."
+                ))
+                .color(t.colors.muted_foreground),
             );
         });
         return;
@@ -142,7 +158,7 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.add(
             egui::Label::new(
-                RichText::new("Sincronizar subtítulos")
+                RichText::new(ts!("Sincronizar subtítulos", "Sync subtitles"))
                     .size(t.typography.subtitle)
                     .color(t.colors.foreground),
             )
@@ -152,18 +168,27 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
             let close = Button::icon(ph::X)
                 .variant(ActionVariant::Ghost)
                 .size(ActionSize::Sm)
-                .name("Ocultar panel")
+                .name(ts!("Ocultar panel", "Hide panel"))
                 .show(ui, &t)
-                .tooltip(&t, "Ocultar panel (Ctrl+Shift+S)");
+                .tooltip(
+                    &t,
+                    ts!("Ocultar panel (Ctrl+Shift+S)", "Hide panel (Ctrl+Shift+S)"),
+                );
             if close.clicked() {
                 state.show_sync_panel = false;
             }
-            if Button::new("Reintentar")
+            if Button::new(ts!("Reintentar", "Retry"))
                 .variant(ActionVariant::Ghost)
                 .size(ActionSize::Sm)
                 .leading_icon(ph::ARROWS_CLOCKWISE)
                 .show(ui, &t)
-                .tooltip(&t, "Reintentar carga de forma de onda y subtítulo")
+                .tooltip(
+                    &t,
+                    ts!(
+                        "Reintentar carga de forma de onda y subtítulo",
+                        "Retry loading the waveform and the subtitle"
+                    ),
+                )
                 .clicked()
             {
                 state.retry_sync_loads();
@@ -196,7 +221,7 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
         draw_audio_selector(ui, state, 230.0);
         ui.add_space(6.0);
         ui.label(
-            RichText::new("Subtítulo")
+            RichText::new(ts!("Subtítulo", "Subtitle"))
                 .size(t.typography.small)
                 .color(t.colors.subtle_foreground),
         );
@@ -212,16 +237,16 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     let _ = Progress::determinate(state.waveform_progress.clamp(0.0, 1.0))
-                        .label("Cálculo de forma de onda")
+                        .label(ts!("Cálculo de forma de onda", "Waveform computation"))
                         .show(ui, &t);
                 },
             );
             ui.label(
-                RichText::new(format!("Forma de onda {pct:.0}%"))
+                RichText::new(tr!("Forma de onda {pct:.0}%", "Waveform {pct:.0}%"))
                     .size(t.typography.small)
                     .color(t.colors.muted_foreground),
             );
-            if Button::new("Cancelar")
+            if Button::new(ts!("Cancelar", "Cancel"))
                 .variant(ActionVariant::Ghost)
                 .size(ActionSize::Sm)
                 .show(ui, &t)
@@ -232,14 +257,20 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
                 }
                 state.waveform_loading_key = None;
                 state.waveform_cancel = None;
-                state.waveform_error = Some("Cálculo de forma de onda cancelado.".to_string());
+                state.waveform_error = Some(
+                    ts!(
+                        "Cálculo de forma de onda cancelado.",
+                        "Waveform computation cancelled."
+                    )
+                    .to_string(),
+                );
                 state.waveform_failed_key = Some(key);
             }
         });
     }
     if state.sync_doc_loading_key.is_some() {
         ui.label(
-            RichText::new("Cargando subtítulo…")
+            RichText::new(ts!("Cargando subtítulo…", "Loading subtitle…"))
                 .size(t.typography.small)
                 .color(t.colors.muted_foreground),
         );
@@ -247,7 +278,7 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
     if let Some(err) = state.waveform_error.clone() {
         ui.add(
             egui::Label::new(
-                RichText::new(format!("Forma de onda: {err}"))
+                RichText::new(tr!("Forma de onda: {err}", "Waveform: {err}"))
                     .size(t.typography.small)
                     .color(t.colors.destructive),
             )
@@ -257,7 +288,7 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
     if let Some(err) = state.sync_doc_error.clone() {
         ui.add(
             egui::Label::new(
-                RichText::new(format!("Subtítulo: {err}"))
+                RichText::new(tr!("Subtítulo: {err}", "Subtitle: {err}"))
                     .size(t.typography.small)
                     .color(t.colors.destructive),
             )
@@ -269,7 +300,10 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
     muted_note(
         ui,
         &t,
-        "Arrastra la franja de subtítulos hasta que coincida con las voces. Rueda para zoom, arrastra la onda para moverte.",
+        ts!(
+            "Arrastra la franja de subtítulos hasta que coincida con las voces. Rueda para zoom, arrastra la onda para moverte.",
+            "Drag the subtitle strip until it lines up with the voices. Scroll to zoom, drag the waveform to move around."
+        ),
     );
     ui.add_space(2.0);
 
@@ -285,7 +319,7 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
     crate::ui::control_row(ui, t.sizes.control_sm, true, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(
-            RichText::new("Desplazamiento")
+            RichText::new(ts!("Desplazamiento", "Offset"))
                 .size(t.typography.small)
                 .color(t.colors.subtle_foreground),
         );
@@ -295,7 +329,7 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
             InputOptions::new(
                 Control::new(
                     egui::Id::unique("sync_offset_field"),
-                    "Desplazamiento en milisegundos",
+                    ts!("Desplazamiento en milisegundos", "Offset in milliseconds"),
                 )
                 .size(FieldSize::Small)
                 .width(92.0),
@@ -325,11 +359,11 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
                 );
             }
         }
-        if Button::new("Restablecer")
+        if Button::new(ts!("Restablecer", "Reset"))
             .variant(ActionVariant::Ghost)
             .size(ActionSize::Sm)
             .show(ui, &t)
-            .tooltip(&t, "Desplazamiento 0 ms")
+            .tooltip(&t, ts!("Desplazamiento 0 ms", "Offset 0 ms"))
             .clicked()
         {
             new_offset = Some(0);
@@ -349,7 +383,10 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
             )
             .tooltip(
                 &t,
-                "Zoom de la línea de tiempo (o rueda del ratón sobre la onda)",
+                ts!(
+                    "Zoom de la línea de tiempo (o rueda del ratón sobre la onda)",
+                    "Timeline zoom (or scroll over the waveform)"
+                ),
             );
         let center = state.sync_view_start_ms + current_span * 0.5;
         let new_span = (total_ms / zoom.max(1.0)).clamp(min_span, max_span);
@@ -372,9 +409,9 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
             && state.sync_doc.is_some()
             && state.waveform.is_some();
         let auto_btn = Button::new(if state.sync_auto_running {
-            "Alineando…"
+            ts!("Alineando…", "Aligning…")
         } else {
-            "Alinear automáticamente"
+            ts!("Alinear automáticamente", "Align automatically")
         })
         .variant(ActionVariant::Secondary)
         .size(ActionSize::Sm)
@@ -384,7 +421,10 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
         if !can_auto {
             let _ = auto_btn.tooltip(
                 &t,
-                "Requiere forma de onda y subtítulo cargados (y sin aplicar en curso)",
+                ts!(
+                    "Requiere forma de onda y subtítulo cargados (y sin aplicar en curso)",
+                    "Needs the waveform and a subtitle loaded (and nothing being applied)"
+                ),
             );
         } else if auto_btn.clicked() {
             state.start_auto_align();
@@ -395,10 +435,14 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
             && state.sync_doc.is_some()
             && state.sync_target.is_some()
             && state.sync_offset_ms != 0;
-        let save_label = format!("Guardar desplazamiento de {:+} ms", state.sync_offset_ms);
+        let save_label = tr!(
+            "Guardar desplazamiento de {:+} ms",
+            "Save {:+} ms offset",
+            state.sync_offset_ms
+        );
         if state.sync_apply_running {
             ui.label(
-                RichText::new("Aplicando desplazamiento…")
+                RichText::new(ts!("Aplicando desplazamiento…", "Applying offset…"))
                     .size(t.typography.small)
                     .color(t.colors.muted_foreground),
             );
@@ -411,7 +455,10 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
             if !can_apply {
                 let _ = save_btn.tooltip(
                     &t,
-                    "Ajusta un desplazamiento distinto de 0 y espera a que cargue el subtítulo",
+                    ts!(
+                        "Ajusta un desplazamiento distinto de 0 y espera a que cargue el subtítulo",
+                        "Set an offset other than 0 and wait for the subtitle to load"
+                    ),
                 );
             } else if save_btn.clicked() {
                 state.start_apply_sync_offset();
@@ -431,13 +478,17 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
         muted_note(
             ui,
             &t,
-            "La alineación automática es aproximada. Con alass instalado es más precisa.",
+            ts!(
+                "La alineación automática es aproximada. Con alass instalado es más precisa.",
+                "Automatic alignment is approximate. It is more accurate with alass installed."
+            ),
         );
     }
 
     if let Some(proposal) = state.sync_auto_proposal.clone() {
-        let body = format!(
+        let body = tr!(
             "{:+} ms · Confianza {:.0}% · Método: {}{}",
+            "{:+} ms · Confidence {:.0}% · Method: {}{}",
             proposal.offset_ms,
             proposal.confidence * 100.0,
             proposal.method,
@@ -448,14 +499,17 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
             }
         );
         let mut actions = BannerActions::default();
-        actions.primary = Some((ph::CHECK, "Aceptar propuesta"));
-        actions.secondary = Some("Descartar");
+        actions.primary = Some((ph::CHECK, ts!("Aceptar propuesta", "Accept proposal")));
+        actions.secondary = Some(ts!("Descartar", "Discard"));
         let out = action_banner_with(
             ui,
             &t,
             BannerKind::Info,
             ph::MAGIC_WAND,
-            "Propuesta de alineación automática",
+            ts!(
+                "Propuesta de alineación automática",
+                "Automatic alignment proposal"
+            ),
             &body,
             actions,
         );
@@ -465,8 +519,9 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
             state.sync_offset_text = offset.to_string();
             state.sync_auto_proposal = None;
             state.toast_message = Some((
-                format!(
-                    "Propuesta aceptada: {offset:+} ms. Guarda el desplazamiento para aplicarla."
+                tr!(
+                    "Propuesta aceptada: {offset:+} ms. Guarda el desplazamiento para aplicarla.",
+                    "Proposal accepted: {offset:+} ms. Save the offset to apply it."
                 ),
                 false,
             ));
@@ -478,7 +533,7 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
     if let Some(err) = state.sync_auto_error.clone() {
         ui.add(
             egui::Label::new(
-                RichText::new(format!("Auto-alineación: {err}"))
+                RichText::new(tr!("Auto-alineación: {err}", "Auto-align: {err}"))
                     .size(t.typography.small)
                     .color(t.colors.destructive),
             )
@@ -506,13 +561,23 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(
-            RichText::new(format!("Líneas cercanas, con {offset:+} ms ya aplicados"))
-                .size(t.typography.small)
-                .color(t.colors.foreground),
+            RichText::new(tr!(
+                "Líneas cercanas, con {offset:+} ms ya aplicados",
+                "Nearby lines, with {offset:+} ms applied"
+            ))
+            .size(t.typography.small)
+            .color(t.colors.foreground),
         );
     });
     if state.sync_doc.is_none() {
-        muted_note(ui, &t, "Cargando o sin subtítulos disponibles…");
+        muted_note(
+            ui,
+            &t,
+            ts!(
+                "Cargando o sin subtítulos disponibles…",
+                "Loading, or no subtitles available…"
+            ),
+        );
         return;
     }
     let cursor = state.sync_cursor_ms;
@@ -523,7 +588,14 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
         .auto_shrink([false, true])
         .show(ui, |ui| {
             if state.sync_near_cues.is_empty() {
-                muted_note(ui, &t, "No hay líneas de subtítulo cercanas.");
+                muted_note(
+                    ui,
+                    &t,
+                    ts!(
+                        "No hay líneas de subtítulo cercanas.",
+                        "No nearby subtitle lines."
+                    ),
+                );
                 return;
             }
             for cue in &state.sync_near_cues {
@@ -823,9 +895,12 @@ fn draw_waveform_canvas(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
         }
     } else {
         let msg = if state.waveform_loading_key.is_some() {
-            "Calculando forma de onda en segundo plano…"
+            ts!(
+                "Calculando forma de onda en segundo plano…",
+                "Computing the waveform in the background…"
+            )
         } else {
-            "Sin forma de onda disponible"
+            ts!("Sin forma de onda disponible", "No waveform available")
         };
         painter.text(
             wave_rect.center(),

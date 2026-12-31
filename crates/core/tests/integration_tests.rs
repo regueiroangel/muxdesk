@@ -268,6 +268,7 @@ fn test_native_header_scanning_and_cache() {
 
 #[test]
 fn test_directplay_xray_profiles() {
+    muxdesk_core::i18n::set_lang(muxdesk_core::i18n::Lang::Es);
     let profiles = builtin_profiles();
     let chrome = find_profile(&profiles, "chrome_web").expect("chrome profile");
     let tv = find_profile(&profiles, "generic_tv").expect("tv profile");
@@ -468,6 +469,7 @@ fn test_episode_and_external_subtitle_matching() {
 
 #[test]
 fn test_dry_run_real_lossless_remux_and_rollback() {
+    muxdesk_core::i18n::set_lang(muxdesk_core::i18n::Lang::Es);
     require_ffmpeg();
     let tmp = TempDir::new("remux");
     let mkv_path = generate_synthetic_multi_track_mkv(tmp.path(), "Series.S01E01.mkv");
@@ -1324,6 +1326,7 @@ fn test_parallel_batch_remux_and_cache_batch_perf() {
 
 #[test]
 fn test_jellyfin_refresh_http_mock() {
+    muxdesk_core::i18n::set_lang(muxdesk_core::i18n::Lang::Es);
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock jellyfin listener");
     let addr = listener.local_addr().expect("listener addr");
     let handle = thread::spawn(move || {

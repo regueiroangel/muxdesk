@@ -1,47 +1,64 @@
 # muxdesk
 
-[English](README.en.md)
+<img src="assets/icon/muxdesk.svg" width="96" align="right" alt="">
 
-Descubre qué vídeos va a recodificar tu servidor y limpia sus pistas en lote, sin perder calidad.
+[Español](README.es.md)
 
-Recodificar es volver a comprimir el vídeo o el audio mientras lo ves. Gasta mucho procesador y puede dar tirones.
+Find out which videos your server will transcode and clean up their tracks in batch, without losing quality.
 
-![Interfaz de muxdesk con la vista de lote](assets/screenshots/batch.png)
+Transcoding means compressing the video or audio again while you watch. It uses a lot of CPU and can make playback stutter.
 
-## El problema
+![muxdesk interface with the batch view](assets/screenshots/batch.png)
 
-Un vídeo da tirones o el procesador del servidor se pone al 100 % porque el televisor no puede reproducirlo tal como está. Muchos archivos traen seis pistas de audio con el idioma equivocado por defecto. Otros tienen los subtítulos desincronizados. Hoy en día hay que juntar varias herramientas para arreglarlo.
+## The problem
 
-## Qué puedes hacer
+A video stutters or the server's CPU goes to 100 % because the TV cannot play it as it is. Many files come with six audio tracks and the wrong default language. Others have subtitles that are out of sync. Today you have to combine several tools to fix that.
 
-- **Ver qué se reproduce directamente.** Elige un perfil de dispositivo y mira qué archivos se reproducen sin cambios y cuáles no, con el motivo en la ficha de cada archivo. Las razones salen del perfil elegido.
+## What you can do
 
-  ![Ficha de detalle con el motivo de compatibilidad](assets/screenshots/details.png)
+- **See what plays directly.** Pick a device profile and see which files play without changes and which do not, with the reason on each file's details panel. The reasons come from the selected profile.
 
-- **Limpiar pistas en lote.** Quita pistas, cambia idiomas y marcas, reordena y añade subtítulos externos sin recodificar. Ves una vista previa de cada cambio y, al aplicar, se guarda una copia `.bak` y puedes deshacer.
+  ![Details panel with the compatibility reason](assets/screenshots/details.png)
 
-- **Alinear subtítulos con el audio.** Ajusta el desfase de un subtítulo con la forma de onda: arrastra la franja de subtítulos o usa la auto-alineación. Antes de guardar ves las líneas cercanas y el desplazamiento que se va a aplicar.
+- **Clean tracks in batch.** Remove tracks, change languages and flags, reorder and add external subtitles without re-encoding. You get a preview of every change and, when you apply, a `.bak` copy is kept and you can undo.
 
-  ![Panel de forma de onda y subtítulos](assets/screenshots/sync.png)
+- **Line up subtitles with the audio.** Adjust a subtitle's offset on the waveform: drag the subtitle strip or use auto-align. Before saving you see the nearby lines and the offset that will be applied.
 
-- **Previsualizar y exportar un clip.** Abre la vista previa, marca el inicio y el fin y exporta el fragmento. Puedes copiar las pistas tal cual o usar un preset para cambiar el formato o el tamaño.
+  ![Waveform and subtitle panel](assets/screenshots/sync.png)
 
-  ![Vista previa y exportación de clips](assets/screenshots/preview.png)
+- **Preview and export a clip.** Open the preview, set the start and end and export the clip. You can copy the tracks as they are or use a preset to change the format or size.
 
-## Seguridad
+  ![Clip preview and export](assets/screenshots/preview.png)
 
-- Nada cambia hasta que pulsas aplicar. Antes ves el plan con todos los cambios, también con `--dry-run` en la línea de comandos. `apply` sin `--yes` pide confirmación.
-- El original solo se sustituye después de comprobar el archivo nuevo: que existe, no está vacío y tiene las pistas esperadas.
-- Por defecto se guarda una copia `.bak` junto al original. Se puede desactivar con `--no-backup` o desde la interfaz. Desde la interfaz puedes deshacer el último lote.
-- Si el original cambia mientras se prepara el remux o justo antes de sustituirlo, se rechaza la operación y no se toca el archivo.
+## Safety
 
-## Instalación y compilación
+- Nothing changes until you press apply. Before that you see the plan with every change, including with `--dry-run` on the command line. `apply` without `--yes` asks for confirmation.
+- The original is only replaced after the new file is checked: it exists, is not empty and has the expected tracks.
+- A `.bak` copy is kept next to the original by default. It can be turned off with `--no-backup` or from the interface. Undo the last batch from the interface, or any batch with `muxdesk undo`.
+- If the original changes while the remux is being prepared or just before it is replaced, the operation is refused and the file is left alone.
 
-No hay binarios ni paquetes publicados. Se compila desde el código fuente.
+## Install
 
-Necesitas Rust 1.99.1, que fija `rust-toolchain.toml`, y Cargo. Para aplicar cambios, previsualizar y exportar clips hace falta `ffmpeg`. `mkvmerge` y `alass` son opcionales; si están instalados, se usan para remuxar MKV y para la auto-alineación de subtítulos.
+Download from [Releases](https://github.com/regueiroangel/muxdesk/releases).
 
-Desde la raíz del proyecto:
+| File | For |
+| --- | --- |
+| `muxdesk-0.1.0-windows-x86_64.zip` | Windows 10/11: desktop app and command line |
+| `muxdesk-0.1.0-linux-x86_64.tar.gz` | Linux: desktop app and command line (glibc 2.35 or later) |
+| `muxdesk-cli-0.1.0-linux-x86_64.tar.gz` | Servers and NAS: command line only, static, no dependencies |
+| `muxdesk-cli-0.1.0-linux-aarch64.tar.gz` | The same for ARM64 (Raspberry Pi 4/5 with a 64-bit system, ARM NAS) |
+
+- **Windows:** unzip and open `muxdesk-gui.exe`. The program is not signed, so SmartScreen may ask before the first start.
+- **Linux:** unpack and run `./install.sh`. It installs for your user in `~/.local`; `./install.sh --uninstall` removes it.
+- **Server:** unpack and copy `muxdesk` to a folder on your `PATH`. See [muxdesk on a server](docs/server.md).
+
+Looking and checking need nothing else. To apply changes, preview and export clips, install `ffmpeg` (Windows: `winget install Gyan.FFmpeg`). `mkvmerge` and `alass` are optional: if installed, they are used to remux MKV and to align subtitles.
+
+The interface follows the system language, English or Spanish. Change it from the ⋯ menu, with `--lang` on the command line or with `MUXDESK_LANG`.
+
+### Build from source
+
+You need Rust 1.99.1, pinned by `rust-toolchain.toml`.
 
 ```bash
 cargo build --workspace --release
@@ -49,60 +66,75 @@ cargo build --workspace --release
 ./target/release/muxdesk --help
 ```
 
-## Línea de comandos
+## Command line
 
-Los binarios quedan en `target/release/`. Si no los tienes en el `PATH`, usa `./target/release/muxdesk`.
-
-`rules/anime-es-gl.toml` y `profiles/example-custom.toml` son ejemplos. Cámbialos o copia su formato para tus propios casos.
+`rules/anime-es-gl.toml` and `profiles/example-custom.toml` are examples. Change them or copy their format for your own cases.
 
 ```bash
-# Ver herramientas disponibles y perfiles de compatibilidad
+# Show available tools and compatibility profiles
 muxdesk tools
 muxdesk profiles
 
-# Escanear una carpeta y comprobar la compatibilidad con un perfil
-muxdesk scan ~/Vídeos --threads 4
-muxdesk check ~/Vídeos --profile vaapi_modest
-muxdesk check ~/Vídeos --profile ./profiles/example-custom.toml
+# Scan a folder and check compatibility against a profile
+muxdesk scan ~/Videos --threads 4
+muxdesk check ~/Videos --profile vaapi_modest
+muxdesk check ~/Videos --profile ./profiles/example-custom.toml
 
-# Ver el plan sin tocar nada y aplicarlo después
-muxdesk apply ~/Vídeos --rule ./rules/anime-es-gl.toml --dry-run
-muxdesk apply ~/Vídeos --rule ./rules/anime-es-gl.toml
-muxdesk apply ~/Vídeos --rule ./rules/anime-es-gl.toml --yes
+# Remove image subtitles, put the matching .srt inside and keep two audio languages
+muxdesk apply ~/Videos --drop-image-subs --embed-subs --keep-audio en,es --dry-run
+muxdesk apply ~/Videos --drop-image-subs --embed-subs --keep-audio en,es
 
-# Ajustar un subtítulo externo
-muxdesk sync ~/Vídeos/sintel.mkv ~/Vídeos/sintel.srt --offset-ms -350 --out ~/Vídeos/sintel.sync.srt
-muxdesk sync ~/Vídeos/sintel.mkv ~/Vídeos/sintel.srt --auto --dry-run
+# Put the originals back
+muxdesk undo ~/Videos
 
-# Exportar un clip
-muxdesk clip ~/Vídeos/sintel.mkv --start 00:00:01 --end 00:00:03 --preset lossless --out ~/Vídeos/clip.mkv
+# The same with a rule file
+muxdesk apply ~/Videos --rule ./rules/anime-es-gl.toml --dry-run
+muxdesk apply ~/Videos --rule ./rules/anime-es-gl.toml
+muxdesk apply ~/Videos --rule ./rules/anime-es-gl.toml --yes
+
+# Adjust an external subtitle
+muxdesk sync ~/Videos/sintel.mkv ~/Videos/sintel.srt --offset-ms -350 --out ~/Videos/sintel.sync.srt
+muxdesk sync ~/Videos/sintel.mkv ~/Videos/sintel.srt --auto --dry-run
+
+# Export a clip
+muxdesk clip ~/Videos/sintel.mkv --start 00:00:01 --end 00:00:03 --preset lossless --out ~/Videos/clip.mkv
 ```
 
-## Rendimiento y tamaño
+## Speed
 
-En un disco NVMe, con 2.000 archivos MKV ya en la caché del sistema, el escaneo con la línea de comandos tarda 0,03 s y usa 16 MB de memoria como máximo. El binario de línea de comandos ocupa 1,8 MB y la aplicación de escritorio unos 10 MB.
+muxdesk reads only the headers of each file, with its own MKV and MP4 parsers, instead of starting `ffprobe` once per video.
 
-## Límites
+187 real videos (337 GB) on a home server: Intel i3-3110M from 2012, 4 threads, hard disk.
 
-- Solo está probado en Linux (Fedora). Windows y macOS no se han probado.
-- El uso de `mkvmerge` y `alass` todavía no está probado.
-- La interfaz está solo en español.
-- Los veredictos de compatibilidad salen de los perfiles, no de consultar el dispositivo real. Si tu televisor o reproductor se comporta distinto, ajusta el perfil.
-- Si el problema es el propio vídeo, por ejemplo HEVC de 10 bits en un equipo que no lo admite, muxdesk te lo dice pero no lo convierte. Sí puede quitar o cambiar las pistas de audio y subtítulos que obligan a recodificar.
-- No es un reproductor y no repara archivos dañados. Solo recodifica al exportar un clip con un formato que lo necesite.
+| Read every file | muxdesk | `ffprobe`, one by one | `ffprobe`, 4 at a time |
+| --- | --- | --- | --- |
+| Already in the system cache | **0.03 s** | 28 s | 13 s |
+| First read from the hard disk | **8 s** | 38 s | 18 s |
 
-## Workspace, pruebas y licencia
+Cleaning is a stream copy, so the disk sets the pace: removing the image subtitle and adding the text one in 8 episodes of 2 GB (16 GB) took 2 minutes on a laptop with an NVMe disk.
+
+The command line is one 2 MB file and the desktop app takes about 10 MB. Measure your own library with `muxdesk bench <folder>`.
+
+## Limits
+
+- The Windows build passes the automated tests on Windows, but the desktop app has been used by hand only on Linux (Fedora). There is no macOS build.
+- Alignment through `alass` has not been tested yet.
+- Compatibility verdicts come from profiles, not from checking the real device. If your TV or player behaves differently, adjust the profile.
+- If the video itself is the problem, for example 10-bit HEVC on a device that does not support it, muxdesk tells you but does not convert it. It can remove or change the audio and subtitle tracks that force transcoding.
+- It is not a player and does not repair damaged files. It only re-encodes when you export a clip in a format that needs it.
+
+## Workspace, tests and license
 
 ```text
-crates/core   motor: escaneo, perfiles, reglas y remux
-crates/cli    binario de línea de comandos (muxdesk)
-crates/app    aplicación de escritorio (muxdesk-gui)
+crates/core   engine: scanning, profiles, rules and remux
+crates/cli    command-line binary (muxdesk)
+crates/app    desktop application (muxdesk-gui)
 ```
 
-Pruebas:
+Tests:
 
 ```bash
 cargo test --workspace
 ```
 
-Licencia: MIT. Consulta [LICENSE](LICENSE).
+License: MIT. See [LICENSE](LICENSE).

@@ -4,6 +4,7 @@ use crate::ui::{
 };
 use eframe::egui::{self, Align, Layout, RichText};
 use muxdesk_core::{CompatStatus, MediaFile, format_bytes, format_duration, language_name};
+use muxdesk_core::{tr, ts};
 use tokito_ui::Tokens;
 use tokito_ui::components::{
     ActionSize, ActionVariant, BannerKind, Button, ColumnWidth, DataColumn, DataTable, Empty,
@@ -12,27 +13,11 @@ use tokito_ui::components::{
 use tokito_ui::icons::ph;
 
 /// Verdicts from best to worst, as the bar and the filters show them.
-const VERDICTS: [(CompatStatus, StatusFilter, &str); 4] = [
-    (
-        CompatStatus::DirectPlay,
-        StatusFilter::DirectPlay,
-        "Directo",
-    ),
-    (
-        CompatStatus::DirectStream,
-        StatusFilter::DirectStream,
-        "Conversión ligera",
-    ),
-    (
-        CompatStatus::Transcode,
-        StatusFilter::Transcode,
-        "Transcodifica",
-    ),
-    (
-        CompatStatus::Unknown,
-        StatusFilter::Unknown,
-        "Sin verificar",
-    ),
+const VERDICTS: [(CompatStatus, StatusFilter); 4] = [
+    (CompatStatus::DirectPlay, StatusFilter::DirectPlay),
+    (CompatStatus::DirectStream, StatusFilter::DirectStream),
+    (CompatStatus::Transcode, StatusFilter::Transcode),
+    (CompatStatus::Unknown, StatusFilter::Unknown),
 ];
 
 /// The answer for the whole folder: how many files play as they are on the
@@ -40,7 +25,7 @@ const VERDICTS: [(CompatStatus, StatusFilter, &str); 4] = [
 pub fn show_overview(ui: &mut egui::Ui, state: &mut AppState) {
     let t = tokito_ui::theme::tokens(ui.ctx());
     let total = state.entries.len();
-    let counts = VERDICTS.map(|(status, _, _)| {
+    let counts = VERDICTS.map(|(status, _)| {
         state
             .entries
             .iter()
@@ -54,12 +39,24 @@ pub fn show_overview(ui: &mut egui::Ui, state: &mut AppState) {
             egui::Label::new(
                 RichText::new(if total == 1 {
                     if counts[0] == 1 {
-                        "Este vídeo se ve sin recodificar en".to_string()
+                        ts!(
+                            "Este vídeo se ve sin recodificar en",
+                            "This video plays without re-encoding on"
+                        )
+                        .to_string()
                     } else {
-                        "Este vídeo no se ve tal cual en".to_string()
+                        ts!(
+                            "Este vídeo no se ve tal cual en",
+                            "This video does not play as is on"
+                        )
+                        .to_string()
                     }
                 } else {
-                    format!("{} de {total} vídeos se ven sin recodificar en", counts[0])
+                    tr!(
+                        "{} de {total} vídeos se ven sin recodificar en",
+                        "{} of {total} videos play without re-encoding on",
+                        counts[0]
+                    )
                 })
                 .size(t.typography.subtitle)
                 .color(t.colors.foreground),
@@ -76,13 +73,14 @@ pub fn show_overview(ui: &mut egui::Ui, state: &mut AppState) {
             ui,
             &t,
             None,
-            "Todos",
+            ts!("Todos", "All"),
             total,
             state.status_filter == StatusFilter::All,
         ) {
             state.status_filter = StatusFilter::All;
         }
-        for ((status, filter, label), count) in VERDICTS.iter().zip(counts) {
+        for ((status, filter), count) in VERDICTS.iter().zip(counts) {
+            let label = crate::ui::verdict_label(*status);
             let on = state.status_filter == *filter;
             if count == 0 && !on {
                 continue;
@@ -104,7 +102,7 @@ fn device_select(ui: &mut egui::Ui, t: &Tokens, state: &mut AppState, width: f32
     let mut chosen = Some(current);
     let labels: Vec<String> = state.profiles.iter().map(|p| p.name.clone()).collect();
     let resp = Select::new("topbar_profile_select", &mut chosen)
-        .label("Dispositivo")
+        .label(ts!("Dispositivo", "Device"))
         .size(PickerSize::Default)
         .width(width)
         .show(ui, t, |s| {
@@ -121,7 +119,10 @@ fn device_select(ui: &mut egui::Ui, t: &Tokens, state: &mut AppState, width: f32
     }
     resp.response.tooltip(
         t,
-        "Dispositivo o servidor con el que se comparan los vídeos",
+        ts!(
+            "Dispositivo o servidor con el que se comparan los vídeos",
+            "Device or server the videos are checked against"
+        ),
     );
 }
 
@@ -188,7 +189,7 @@ fn proportion_bar(ui: &mut egui::Ui, t: &Tokens, state: &AppState, counts: &[usi
     let gap = 3.0;
     let usable = width - gap * (shown.saturating_sub(1)) as f32;
     let mut x = rect.left();
-    for ((status, filter, _), count) in VERDICTS.iter().zip(counts) {
+    for ((status, filter), count) in VERDICTS.iter().zip(counts) {
         if *count == 0 {
             continue;
         }
@@ -211,7 +212,7 @@ fn proportion_bar(ui: &mut egui::Ui, t: &Tokens, state: &AppState, counts: &[usi
         .iter()
         .zip(counts)
         .filter(|(_, c)| **c > 0)
-        .map(|((_, _, label), c)| format!("{label}: {c}"))
+        .map(|((status, _), c)| format!("{}: {c}", crate::ui::verdict_label(*status)))
         .collect::<Vec<_>>()
         .join("\n");
     response.tooltip(t, text);
@@ -231,8 +232,11 @@ pub fn show_ffmpeg_banner(ui: &mut egui::Ui, state: &AppState) {
         &t,
         BannerKind::Warning,
         ph::WARNING,
-        "Falta ffmpeg",
-        "Puedes explorar y comprobar archivos. Para aplicar cambios, instala ffmpeg.",
+        ts!("Falta ffmpeg", "ffmpeg is missing"),
+        ts!(
+            "Puedes explorar y comprobar archivos. Para aplicar cambios, instala ffmpeg.",
+            "You can browse and check files. Install ffmpeg to apply changes."
+        ),
     );
 }
 
@@ -265,11 +269,14 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
 
     if state.is_scanning && state.entries.is_empty() {
         let detail = match &state.scan_progress {
-            Some(p) => format!(
+            Some(p) => tr!(
                 "{} archivos encontrados · {} procesados ({} en caché)",
-                p.discovered, p.processed, p.cache_hits
+                "{} files found · {} processed ({} cached)",
+                p.discovered,
+                p.processed,
+                p.cache_hits
             ),
-            None => "Descubriendo archivos…".to_string(),
+            None => ts!("Descubriendo archivos…", "Finding files…").to_string(),
         };
         let frac = state.scan_progress.as_ref().and_then(|p| {
             if p.discovered > 0 {
@@ -281,7 +288,7 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
         let cancel_clicked = empty_state(
             ui,
             "scanning_state",
-            "Escaneando la carpeta…",
+            ts!("Escaneando la carpeta…", "Scanning the folder…"),
             &detail,
             ph::MAGNIFYING_GLASS,
             |ui, t| {
@@ -291,18 +298,18 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
                     |ui| match frac {
                         Some(value) => {
                             let _ = Progress::determinate(value)
-                                .label("Progreso del escaneo")
+                                .label(ts!("Progreso del escaneo", "Scan progress"))
                                 .show(ui, t);
                         }
                         None => {
                             let _ = Progress::indeterminate("scan_indeterminate")
-                                .label("Progreso del escaneo")
+                                .label(ts!("Progreso del escaneo", "Scan progress"))
                                 .show(ui, t);
                         }
                     },
                 );
                 ui.add_space(8.0);
-                Button::new("Cancelar escaneo")
+                Button::new(ts!("Cancelar escaneo", "Cancel scan"))
                     .variant(ActionVariant::Secondary)
                     .leading_icon(ph::X)
                     .show(ui, t)
@@ -321,17 +328,17 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
             let open_clicked = empty_state(
                 ui,
                 "initial_empty_state",
-                "Abre una carpeta de vídeos",
-                "Verás cuáles se reproducen directamente en tu dispositivo y podrás limpiar sus pistas en lote, sin recodificar.",
+                ts!("Abre una carpeta de vídeos", "Open a folder of videos"),
+                ts!("Verás cuáles se reproducen directamente en tu dispositivo y podrás limpiar sus pistas en lote, sin recodificar.", "See which ones play directly on your device and clean their tracks in batch, with no re-encoding."),
                 ph::FILM_STRIP,
                 |ui, t| {
-                    let clicked = Button::new("Abrir carpeta")
+                    let clicked = Button::new(ts!("Abrir carpeta", "Open folder"))
                         .leading_icon(ph::FOLDER_OPEN)
                         .show(ui, t)
                         .clicked();
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("o arrástrala hasta aquí")
+                        RichText::new(ts!("o arrástrala hasta aquí", "or drop it here"))
                             .size(t.typography.small)
                             .color(t.colors.muted_foreground),
                     );
@@ -346,11 +353,11 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
             let open_clicked = empty_state(
                 ui,
                 "empty_folder_state",
-                "Esta carpeta no tiene vídeos",
-                "Añade archivos MKV, MP4 o WebM y vuelve a abrirla, o arrastra otra carpeta aquí.",
+                ts!("Esta carpeta no tiene vídeos", "This folder has no videos"),
+                ts!("Añade archivos MKV, MP4 o WebM y vuelve a abrirla, o arrastra otra carpeta aquí.", "Add MKV, MP4 or WebM files and open it again, or drop another folder here."),
                 ph::FOLDER_OPEN,
                 |ui, t| {
-                    Button::new("Abrir carpeta")
+                    Button::new(ts!("Abrir carpeta", "Open folder"))
                         .leading_icon(ph::FOLDER_OPEN)
                         .show(ui, t)
                         .clicked()
@@ -368,11 +375,14 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
         let clear_clicked = empty_state(
             ui,
             "no_results_state",
-            "Ningún archivo coincide",
-            "Prueba con otra búsqueda o cambia el filtro de compatibilidad.",
+            ts!("Ningún archivo coincide", "No files match"),
+            ts!(
+                "Prueba con otra búsqueda o cambia el filtro de compatibilidad.",
+                "Try another search or change the compatibility filter."
+            ),
             ph::FUNNEL,
             |ui, t| {
-                Button::new("Limpiar filtros")
+                Button::new(ts!("Limpiar filtros", "Clear filters"))
                     .variant(ActionVariant::Secondary)
                     .leading_icon(ph::ARROWS_CLOCKWISE)
                     .show(ui, t)
@@ -392,7 +402,7 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let _ = Progress::indeterminate("rescan_indeterminate")
-                .label("Reescaneando la carpeta")
+                .label(ts!("Reescaneando la carpeta", "Rescanning the folder"))
                 .show(ui, &t);
             let label = state
                 .scan_progress
@@ -406,7 +416,7 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
                         .color(t.colors.muted_foreground),
                 );
             }
-            if Button::new("Cancelar")
+            if Button::new(ts!("Cancelar", "Cancel"))
                 .variant(ActionVariant::Ghost)
                 .size(ActionSize::Sm)
                 .show(ui, &t)
@@ -468,27 +478,42 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
 
     let mut columns = vec![
         DataColumn::new("", ColumnWidth::Fixed(40.0)).unsorted(),
-        DataColumn::new("Veredicto", ColumnWidth::Fixed(140.0)).fit_values(&verdict_fit),
+        DataColumn::new(ts!("Veredicto", "Verdict"), ColumnWidth::Fixed(140.0))
+            .fit_values(&verdict_fit),
     ];
     let mut sort_cols: Vec<(usize, SortColumn)> = Vec::new();
     sort_cols.push((1, SortColumn::Status));
-    columns.push(DataColumn::new("Archivo", ColumnWidth::Flex(110.0)));
+    columns.push(DataColumn::new(
+        ts!("Archivo", "File"),
+        ColumnWidth::Flex(110.0),
+    ));
     sort_cols.push((columns.len() - 1, SortColumn::Name));
     if show_duration {
-        columns.push(DataColumn::numeric("Duración", ColumnWidth::Fixed(64.0)));
+        columns.push(DataColumn::numeric(
+            ts!("Duración", "Length"),
+            ColumnWidth::Fixed(64.0),
+        ));
         sort_cols.push((columns.len() - 1, SortColumn::Duration));
     }
     if show_size {
-        columns.push(DataColumn::numeric("Tamaño", ColumnWidth::Fixed(76.0)));
+        columns.push(DataColumn::numeric(
+            ts!("Tamaño", "Size"),
+            ColumnWidth::Fixed(76.0),
+        ));
         sort_cols.push((columns.len() - 1, SortColumn::Size));
     }
     if show_video {
-        columns.push(DataColumn::new("Vídeo", ColumnWidth::Fixed(132.0)));
+        columns.push(DataColumn::new(
+            ts!("Vídeo", "Video"),
+            ColumnWidth::Fixed(132.0),
+        ));
         sort_cols.push((columns.len() - 1, SortColumn::Video));
     }
     columns.push(DataColumn::new("Audio", ColumnWidth::Fixed(124.0)).unsorted());
     if show_subs {
-        columns.push(DataColumn::new("Subtítulos", ColumnWidth::Fixed(124.0)).unsorted());
+        columns.push(
+            DataColumn::new(ts!("Subtítulos", "Subtitles"), ColumnWidth::Fixed(124.0)).unsorted(),
+        );
     }
 
     let current_col_idx = sort_cols
@@ -533,7 +558,7 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
                 &columns,
                 &mut sort,
                 DataTable::new(row_count, 38.0)
-                    .name("Archivos de vídeo")
+                    .name(ts!("Archivos de vídeo", "Video files"))
                     .header_height(36.0)
                     .cell_padding(6.0)
                     .framed(false)
@@ -607,7 +632,7 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
                             {
                                 let r = ui.add(
                                     egui::Label::new(
-                                        RichText::new("No se puede leer")
+                                        RichText::new(ts!("No se puede leer", "Unreadable"))
                                             .size(t.typography.small)
                                             .color(t.colors.destructive),
                                     )
@@ -716,14 +741,14 @@ fn audio_chips(media: &MediaFile) -> (Vec<Chip>, String) {
                 language_name(&a.language),
                 a.codec.to_ascii_uppercase(),
                 if a.flags.default {
-                    " (por defecto)"
+                    ts!(" (por defecto)", " (default)")
                 } else {
                     ""
                 }
             )
         })
         .collect();
-    (list, tip_or(lines, "Sin audio"))
+    (list, tip_or(lines, ts!("Sin audio", "No audio")))
 }
 
 fn subtitle_chips(media: &MediaFile) -> (Vec<Chip>, String) {
@@ -744,9 +769,13 @@ fn subtitle_chips(media: &MediaFile) -> (Vec<Chip>, String) {
             format!(
                 "{}{}{}",
                 language_name(&s.language),
-                if s.is_bitmap { ", de imagen" } else { "" },
+                if s.is_bitmap {
+                    ts!(", de imagen", ", image-based")
+                } else {
+                    ""
+                },
                 if s.flags.default {
-                    " (por defecto)"
+                    ts!(" (por defecto)", " (default)")
                 } else {
                     ""
                 }
@@ -754,15 +783,16 @@ fn subtitle_chips(media: &MediaFile) -> (Vec<Chip>, String) {
         })
         .collect();
     lines.extend(media.external_subtitles.iter().map(|e| {
-        format!(
+        tr!(
             "{}, en archivo aparte: {}",
+            "{}, in a separate file: {}",
             language_name(&e.detected_language),
             e.file_name
         )
     }));
     (
         inside.chain(outside).collect(),
-        tip_or(lines, "Sin subtítulos"),
+        tip_or(lines, ts!("Sin subtítulos", "No subtitles")),
     )
 }
 
@@ -786,8 +816,12 @@ fn show_table_footer(ui: &mut egui::Ui, t: &Tokens, state: &mut AppState) {
                 .all(|&idx| state.checked_paths.contains(&state.entries[idx].media.path));
         let mut all = all_checked;
         let label = match selected {
-            0 => "Seleccionar todos".to_string(),
-            n => crate::ui::count_of(n, "seleccionado", "seleccionados"),
+            0 => ts!("Seleccionar todos", "Select all").to_string(),
+            n => crate::ui::count_of(
+                n,
+                ts!("seleccionado", "selected"),
+                ts!("seleccionados", "selected"),
+            ),
         };
         ui.add_space(6.0);
         if tokito_ui::components::checkbox(ui, t, &mut all, &label, None).changed() {
@@ -802,7 +836,7 @@ fn show_table_footer(ui: &mut egui::Ui, t: &Tokens, state: &mut AppState) {
             state.plans_dirty = true;
         }
         if selected > 0 {
-            if Button::new("Quitar selección")
+            if Button::new(ts!("Quitar selección", "Clear selection"))
                 .variant(ActionVariant::Ghost)
                 .size(ActionSize::Sm)
                 .show(ui, t)
@@ -814,7 +848,7 @@ fn show_table_footer(ui: &mut egui::Ui, t: &Tokens, state: &mut AppState) {
             // The batch tab has its own primary button.
             if state.right_tab != RightTab::BatchEditor {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if Button::new("Limpiar pistas")
+                    if Button::new(ts!("Limpiar pistas", "Clean tracks"))
                         .leading_icon(ph::BROOM)
                         .size(ActionSize::Sm)
                         .show(ui, t)
@@ -827,9 +861,12 @@ fn show_table_footer(ui: &mut egui::Ui, t: &Tokens, state: &mut AppState) {
         } else if ui.available_width() > 330.0 {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new("Doble clic o espacio para ver un vídeo")
-                        .size(t.typography.small)
-                        .color(t.colors.muted_foreground),
+                    RichText::new(ts!(
+                        "Doble clic o espacio para ver un vídeo",
+                        "Double-click or press Space to preview a video"
+                    ))
+                    .size(t.typography.small)
+                    .color(t.colors.muted_foreground),
                 );
             });
         }

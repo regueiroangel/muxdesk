@@ -2,6 +2,7 @@ pub mod cache;
 pub mod clip;
 pub mod directplay;
 mod fsutil;
+pub mod i18n;
 pub mod jellyfin;
 pub mod matcher;
 pub mod model;

@@ -3,12 +3,13 @@ use crate::model::ContainerKind;
 use crate::parser::inspect_media_file;
 use crate::rules::FilePlan;
 use crate::tools::ToolAvailability;
+use crate::{tr, ts};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -90,7 +91,7 @@ pub fn select_engine(
     } else if tools.ffmpeg.available {
         Ok(RemuxEngine::Ffmpeg)
     } else {
-        Err("Ni ffmpeg ni mkvmerge están instalados en el sistema (instala al menos uno para ejecutar remux).".to_string())
+        Err(ts!("Ni ffmpeg ni mkvmerge están instalados en el sistema (instala al menos uno para ejecutar remux).", "Neither ffmpeg nor mkvmerge is installed (install at least one to remux).").to_string())
     }
 }
 
@@ -438,7 +439,7 @@ pub fn execute_plan(
             skipped: true,
             cancelled: false,
             backup_path: None,
-            log: "Sin cambios necesarios.".to_string(),
+            log: ts!("Sin cambios necesarios.", "No changes needed.").to_string(),
             error: None,
         };
     }
@@ -488,7 +489,11 @@ pub fn execute_plan(
             skipped: true,
             cancelled: false,
             backup_path: None,
-            log: "DRY-RUN: comando no ejecutado.".to_string(),
+            log: ts!(
+                "DRY-RUN: comando no ejecutado.",
+                "DRY-RUN: command not executed."
+            )
+            .to_string(),
             error: None,
         };
     }
@@ -521,7 +526,7 @@ pub fn execute_plan(
         });
     }
 
-    let mut child = match Command::new(&bin_path)
+    let mut child = match crate::tools::command(&bin_path)
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -538,7 +543,11 @@ pub fn execute_plan(
                 cancelled: false,
                 backup_path: None,
                 log: String::new(),
-                error: Some(format!("No se pudo lanzar {}: {e}", bin_path.display())),
+                error: Some(tr!(
+                    "No se pudo lanzar {}: {e}",
+                    "Could not start {}: {e}",
+                    bin_path.display()
+                )),
             };
         }
     };
@@ -662,7 +671,11 @@ pub fn execute_plan(
             backup_path: None,
             log: full_log,
             error: Some(
-                "Operación cancelada por el usuario (archivo original intacto).".to_string(),
+                ts!(
+                    "Operación cancelada por el usuario (archivo original intacto).",
+                    "Cancelled by the user (original file untouched)."
+                )
+                .to_string(),
             ),
         };
     }
@@ -687,8 +700,9 @@ pub fn execute_plan(
             cancelled: false,
             backup_path: None,
             log: full_log.clone(),
-            error: Some(format!(
+            error: Some(tr!(
                 "{} falló (exit={:?}); archivo original intacto. {}",
+                "{} failed (exit={:?}); original file untouched. {}",
                 engine.as_str(),
                 status.ok().and_then(|s| s.code()),
                 full_log.lines().last().unwrap_or("")
@@ -701,7 +715,11 @@ pub fn execute_plan(
         cb(RemuxProgress {
             file_name: plan.file_name.clone(),
             fraction: 0.99,
-            stage: "Validando pistas del archivo generado...".to_string(),
+            stage: ts!(
+                "Validando pistas del archivo generado...",
+                "Checking the tracks of the new file..."
+            )
+            .to_string(),
         });
     }
 
@@ -718,8 +736,9 @@ pub fn execute_plan(
             cancelled: false,
             backup_path: None,
             log: full_log,
-            error: Some(format!(
-                "Validación fallida (original intacto): {validation_err}"
+            error: Some(tr!(
+                "Validación fallida (original intacto): {validation_err}",
+                "Validation failed (original untouched): {validation_err}"
             )),
         };
     }
@@ -758,7 +777,10 @@ pub fn execute_plan(
                 cancelled: false,
                 backup_path: None,
                 log: full_log,
-                error: Some(format!("Error al reemplazar archivo: {replace_err}")),
+                error: Some(tr!(
+                    "Error al reemplazar archivo: {replace_err}",
+                    "Error replacing the file: {replace_err}"
+                )),
             };
         }
     };
@@ -771,7 +793,7 @@ pub fn execute_plan(
         cb(RemuxProgress {
             file_name: plan.file_name.clone(),
             fraction: 1.0,
-            stage: "Completado".to_string(),
+            stage: ts!("Completado", "Done").to_string(),
         });
     }
 
@@ -799,14 +821,16 @@ pub(crate) fn ensure_sufficient_free_space(
     required_bytes: u64,
 ) -> Result<(), String> {
     let available = fs2::available_space(directory).map_err(|e| {
-        format!(
+        tr!(
             "no se pudo consultar el espacio libre en {}: {e}",
+            "could not check free space in {}: {e}",
             directory.display()
         )
     })?;
     if available < required_bytes {
-        return Err(format!(
+        return Err(tr!(
             "espacio libre insuficiente en {}: se necesitan {} para el archivo temporal y solo hay {} disponibles",
+            "not enough free space in {}: the temporary file needs {} and only {} are available",
             directory.display(),
             crate::model::format_bytes(required_bytes),
             crate::model::format_bytes(available)
@@ -816,8 +840,12 @@ pub(crate) fn ensure_sufficient_free_space(
 }
 
 fn verify_source_matches_plan(plan: &FilePlan) -> Result<(), String> {
-    let meta = fs::metadata(&plan.source_path)
-        .map_err(|e| format!("no se pudo leer el archivo de origen: {e}"))?;
+    let meta = fs::metadata(&plan.source_path).map_err(|e| {
+        tr!(
+            "no se pudo leer el archivo de origen: {e}",
+            "could not read the source file: {e}"
+        )
+    })?;
     let modified = meta.modified().ok();
     let mtime_secs = modified
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -833,8 +861,9 @@ fn verify_source_matches_plan(plan: &FilePlan) -> Result<(), String> {
         mtime_secs != plan.source_mtime_secs
     };
     if meta.len() != plan.source_size_bytes || mtime_changed {
-        return Err(format!(
+        return Err(tr!(
             "el archivo de origen cambió después de crear el plan (tamaño {} vs {}, mtime {} vs {}); vuelve a escanear antes de aplicar",
+            "the source file changed after the plan was made (size {} vs {}, mtime {} vs {}); scan again before applying",
             meta.len(),
             plan.source_size_bytes,
             mtime_secs,
@@ -881,7 +910,7 @@ pub fn execute_batch_plans(
                     RemuxProgress {
                         file_name: plan.file_name.clone(),
                         fraction: 0.0,
-                        stage: "Cancelado".to_string(),
+                        stage: ts!("Cancelado", "Cancelled").to_string(),
                     },
                 );
             }
@@ -895,7 +924,11 @@ pub fn execute_batch_plans(
                 backup_path: None,
                 log: String::new(),
                 error: Some(
-                    "Operación cancelada por el usuario (archivo original intacto).".to_string(),
+                    ts!(
+                        "Operación cancelada por el usuario (archivo original intacto).",
+                        "Cancelled by the user (original file untouched)."
+                    )
+                    .to_string(),
                 ),
             };
         }
@@ -916,11 +949,11 @@ pub fn execute_batch_plans(
         let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(cb) = on_progress {
             let (fraction, stage) = if outcome.cancelled {
-                (0.0, "Cancelado".to_string())
+                (0.0, ts!("Cancelado", "Cancelled").to_string())
             } else if outcome.skipped {
-                (1.0, "Sin cambios".to_string())
+                (1.0, ts!("Sin cambios", "No changes").to_string())
             } else if outcome.succeeded {
-                (1.0, "Completado".to_string())
+                (1.0, ts!("Completado", "Done").to_string())
             } else {
                 (0.0, "Error".to_string())
             };
@@ -959,13 +992,25 @@ fn validate_remuxed_output(
     plan: &FilePlan,
     allow_ffprobe_fallback: bool,
 ) -> Result<(), String> {
-    let meta =
-        fs::metadata(temp_output).map_err(|e| format!("el archivo temporal no existe: {e}"))?;
+    let meta = fs::metadata(temp_output).map_err(|e| {
+        tr!(
+            "el archivo temporal no existe: {e}",
+            "the temporary file does not exist: {e}"
+        )
+    })?;
     if meta.len() == 0 {
-        return Err("el archivo temporal generado está vacío (0 bytes)".to_string());
+        return Err(ts!(
+            "el archivo temporal generado está vacío (0 bytes)",
+            "the temporary file is empty (0 bytes)"
+        )
+        .to_string());
     }
-    let inspected = inspect_media_file(temp_output, allow_ffprobe_fallback)
-        .map_err(|e| format!("no se pudieron leer las cabeceras del archivo generado: {e}"))?;
+    let inspected = inspect_media_file(temp_output, allow_ffprobe_fallback).map_err(|e| {
+        tr!(
+            "no se pudieron leer las cabeceras del archivo generado: {e}",
+            "could not read the headers of the new file: {e}"
+        )
+    })?;
     validate_media_against_plan(&inspected, plan)
 }
 
@@ -977,26 +1022,47 @@ fn validate_media_against_plan(
     let expected_subs = plan.kept_subtitles_ordered();
 
     if inspected.video_tracks.len() != plan.video_ops.len() {
-        return Err(format!(
+        return Err(tr!(
             "recuento de pistas de vídeo inesperado (esperadas {}, encontradas {})",
+            "unexpected video track count (expected {}, found {})",
             plan.video_ops.len(),
             inspected.video_tracks.len()
         ));
     }
     if inspected.audio_tracks.len() != expected_audio.len() {
-        return Err(format!(
+        return Err(tr!(
             "recuento de pistas de audio inesperado (esperadas {}, encontradas {})",
+            "unexpected audio track count (expected {}, found {})",
             expected_audio.len(),
             inspected.audio_tracks.len()
         ));
     }
     let expected_sub_count = expected_subs.len() + plan.external_subs_to_add.len();
     if inspected.subtitle_tracks.len() != expected_sub_count {
-        return Err(format!(
+        return Err(tr!(
             "recuento de subtítulos inesperado (esperados {expected_sub_count}, encontrados {})",
+            "unexpected subtitle count (expected {expected_sub_count}, found {})",
             inspected.subtitle_tracks.len()
         ));
     }
+
+    let is_mp4_family = matches!(
+        plan.container,
+        ContainerKind::Mp4 | ContainerKind::M4v | ContainerKind::Mov
+    );
+    // ffmpeg marks the first MP4 track of a kind when none is the default, because a
+    // player needs one to start with. That mark is expected, not a mistake.
+    let expected_default = |pos: usize, wanted: bool, any_wanted: bool, actual: bool| {
+        if is_mp4_family && pos == 0 && !any_wanted {
+            actual
+        } else {
+            wanted
+        }
+    };
+    let any_video = plan.video_ops.iter().any(|t| t.new_default);
+    let any_audio = expected_audio.iter().any(|t| t.new_default);
+    let any_sub = expected_subs.iter().any(|t| t.new_default)
+        || plan.external_subs_to_add.iter().any(|t| t.default);
 
     for (pos, (actual, expected)) in inspected
         .video_tracks
@@ -1005,14 +1071,14 @@ fn validate_media_against_plan(
         .enumerate()
     {
         validate_track_fields(
-            "vídeo",
+            ts!("vídeo", "video"),
             pos,
             &actual.codec,
             &expected.codec,
             &actual.language,
             &expected.new_language,
             actual.flags.default,
-            expected.new_default,
+            expected_default(pos, expected.new_default, any_video, actual.flags.default),
             actual.flags.forced,
             expected.new_forced,
         )?;
@@ -1032,16 +1098,12 @@ fn validate_media_against_plan(
             &actual.language,
             &expected.new_language,
             actual.flags.default,
-            expected.new_default,
+            expected_default(pos, expected.new_default, any_audio, actual.flags.default),
             actual.flags.forced,
             expected.new_forced,
         )?;
     }
 
-    let is_mp4_family = matches!(
-        plan.container,
-        ContainerKind::Mp4 | ContainerKind::M4v | ContainerKind::Mov
-    );
     let force_mov_text = is_mp4_family && !plan.external_subs_to_add.is_empty();
     for (pos, (actual, expected)) in inspected
         .subtitle_tracks
@@ -1055,14 +1117,14 @@ fn validate_media_against_plan(
             expected.codec.as_str()
         };
         validate_track_fields(
-            "subtítulo",
+            ts!("subtítulo", "subtitle"),
             pos,
             &actual.codec,
             expected_codec,
             &actual.language,
             &expected.new_language,
             actual.flags.default,
-            expected.new_default,
+            expected_default(pos, expected.new_default, any_sub, actual.flags.default),
             actual.flags.forced,
             expected.new_forced,
         )?;
@@ -1071,7 +1133,10 @@ fn validate_media_against_plan(
     for (i, external) in plan.external_subs_to_add.iter().enumerate() {
         let pos = ext_offset + i;
         let Some(actual) = inspected.subtitle_tracks.get(pos) else {
-            return Err(format!("falta el subtítulo externo en la posición {pos}"));
+            return Err(tr!(
+                "falta el subtítulo externo en la posición {pos}",
+                "external subtitle missing at position {pos}"
+            ));
         };
         let expected_codec = if force_mov_text {
             "mov_text".to_string()
@@ -1079,14 +1144,14 @@ fn validate_media_against_plan(
             expected_external_subtitle_codec(&external.format)
         };
         validate_track_fields(
-            "subtítulo",
+            ts!("subtítulo", "subtitle"),
             pos,
             &actual.codec,
             &expected_codec,
             &actual.language,
             &external.language,
             actual.flags.default,
-            external.default,
+            expected_default(pos, external.default, any_sub, actual.flags.default),
             actual.flags.forced,
             external.forced,
         )?;
@@ -1094,11 +1159,16 @@ fn validate_media_against_plan(
 
     if let Some(expected_chapters) = plan.chapter_count {
         let actual = inspected.chapter_count.ok_or_else(|| {
-            "no se pudo verificar el recuento de capítulos del archivo generado".to_string()
+            ts!(
+                "no se pudo verificar el recuento de capítulos del archivo generado",
+                "could not verify the chapter count of the new file"
+            )
+            .to_string()
         })?;
         if actual != expected_chapters {
-            return Err(format!(
-                "recuento de capítulos inesperado (esperados {expected_chapters}, encontrados {actual})"
+            return Err(tr!(
+                "recuento de capítulos inesperado (esperados {expected_chapters}, encontrados {actual})",
+                "unexpected chapter count (expected {expected_chapters}, found {actual})"
             ));
         }
     }
@@ -1107,19 +1177,25 @@ fn validate_media_against_plan(
             .attachment_count
             .unwrap_or(inspected.attachments.len() as u32);
         if actual != expected_attachments {
-            return Err(format!(
-                "recuento de adjuntos inesperado (esperados {expected_attachments}, encontrados {actual})"
+            return Err(tr!(
+                "recuento de adjuntos inesperado (esperados {expected_attachments}, encontrados {actual})",
+                "unexpected attachment count (expected {expected_attachments}, found {actual})"
             ));
         }
     }
     if let Some(expected_duration) = plan.duration_ms {
-        let actual = inspected
-            .duration_ms
-            .ok_or_else(|| "no se pudo verificar la duración del archivo generado".to_string())?;
+        let actual = inspected.duration_ms.ok_or_else(|| {
+            ts!(
+                "no se pudo verificar la duración del archivo generado",
+                "could not verify the duration of the new file"
+            )
+            .to_string()
+        })?;
         let tolerance = (expected_duration / 100).clamp(250, 5_000);
         if actual.abs_diff(expected_duration) > tolerance {
-            return Err(format!(
-                "duración inesperada (esperada {expected_duration} ms, encontrada {actual} ms)"
+            return Err(tr!(
+                "duración inesperada (esperada {expected_duration} ms, encontrada {actual} ms)",
+                "unexpected duration (expected {expected_duration} ms, found {actual} ms)"
             ));
         }
     }
@@ -1140,23 +1216,27 @@ fn validate_track_fields(
     expected_forced: bool,
 ) -> Result<(), String> {
     if !actual_codec.eq_ignore_ascii_case(expected_codec) {
-        return Err(format!(
-            "{kind} #{pos}: códec inesperado (esperado {expected_codec}, encontrado {actual_codec})"
+        return Err(tr!(
+            "{kind} #{pos}: códec inesperado (esperado {expected_codec}, encontrado {actual_codec})",
+            "{kind} #{pos}: unexpected codec (expected {expected_codec}, found {actual_codec})"
         ));
     }
     if !actual_language.eq_ignore_ascii_case(expected_language) {
-        return Err(format!(
-            "{kind} #{pos}: idioma inesperado (esperado {expected_language}, encontrado {actual_language})"
+        return Err(tr!(
+            "{kind} #{pos}: idioma inesperado (esperado {expected_language}, encontrado {actual_language})",
+            "{kind} #{pos}: unexpected language (expected {expected_language}, found {actual_language})"
         ));
     }
     if actual_default != expected_default {
-        return Err(format!(
-            "{kind} #{pos}: flag default inesperado (esperado {expected_default}, encontrado {actual_default})"
+        return Err(tr!(
+            "{kind} #{pos}: flag default inesperado (esperado {expected_default}, encontrado {actual_default})",
+            "{kind} #{pos}: unexpected default flag (expected {expected_default}, found {actual_default})"
         ));
     }
     if actual_forced != expected_forced {
-        return Err(format!(
-            "{kind} #{pos}: flag forced inesperado (esperado {expected_forced}, encontrado {actual_forced})"
+        return Err(tr!(
+            "{kind} #{pos}: flag forced inesperado (esperado {expected_forced}, encontrado {actual_forced})",
+            "{kind} #{pos}: unexpected forced flag (expected {expected_forced}, found {actual_forced})"
         ));
     }
     Ok(())
@@ -1196,6 +1276,7 @@ mod tests {
 
     #[test]
     fn rejects_when_free_space_is_insufficient() {
+        crate::i18n::set_lang(crate::i18n::Lang::Es);
         let dir = std::env::temp_dir();
         let err = ensure_sufficient_free_space(&dir, u64::MAX)
             .expect_err("impossible requirement must fail");

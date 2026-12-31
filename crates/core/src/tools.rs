@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -103,7 +104,7 @@ fn probe_tool_path_only(display_name: &str, candidates: &[&str]) -> ToolInfo {
 fn probe_tool(display_name: &str, candidates: &[&str], version_flag: &str) -> ToolInfo {
     for candidate in candidates {
         if let Some(path) = find_in_path(candidate) {
-            let version = Command::new(&path)
+            let version = command(&path)
                 .arg(version_flag)
                 .output()
                 .ok()
@@ -134,9 +135,45 @@ fn probe_tool(display_name: &str, candidates: &[&str], version_flag: &str) -> To
     }
 }
 
+/// `Command` for an external tool. On Windows it stops a console window from
+/// flashing every time the desktop app runs ffmpeg.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// `PATH`, and on Windows also the program's own folder and the default
+/// MKVToolNix folder, whose installer does not touch `PATH`.
+fn search_dirs() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|value| env::split_paths(&value).collect())
+        .unwrap_or_default();
+    #[cfg(windows)]
+    {
+        if let Some(dir) = env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        {
+            dirs.push(dir.join("ffmpeg").join("bin"));
+            dirs.push(dir);
+        }
+        if let Some(root) = env::var_os("ProgramFiles") {
+            dirs.push(PathBuf::from(root).join("MKVToolNix"));
+        }
+    }
+    dirs
+}
+
 pub fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
+    for dir in search_dirs() {
         let full = dir.join(binary);
         if is_executable(&full) {
             return Some(full);

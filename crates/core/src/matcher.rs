@@ -1,4 +1,5 @@
 use crate::model::{ExternalSubtitle, normalize_language};
+use crate::{tr, ts};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -450,7 +451,7 @@ impl ExternalSubtitleIndex {
                     .next()
                     .is_some_and(|c| matches!(c, '.' | '_' | '-' | ' '))
             {
-                matched_indices.push((idx, "nombre exacto".to_string()));
+                matched_indices.push((idx, ts!("nombre exacto", "exact name").to_string()));
             }
         }
 
@@ -468,7 +469,7 @@ impl ExternalSubtitleIndex {
                         _ => true,
                     };
                     if vep.episode == sep.episode && season_compatible {
-                        matched_indices.push((idx, format!("episodio {}", vep.label())));
+                        matched_indices.push((idx, tr!("episodio {}", "episode {}", vep.label())));
                     }
                 }
             }
@@ -529,14 +530,14 @@ pub fn match_external_subtitles(
                     .next()
                     .is_some_and(|c| matches!(c, '.' | '_' | '-' | ' ')))
         {
-            Some("nombre exacto".to_string())
+            Some(ts!("nombre exacto", "exact name").to_string())
         } else if let (Some(vep), Some(sep)) = (video_ep, extract_episode_key(&sub_stem)) {
             let season_compatible = match (vep.season, sep.season) {
                 (Some(vs), Some(ss)) => vs == ss,
                 _ => true,
             };
             if vep.episode == sep.episode && season_compatible {
-                Some(format!("episodio {}", vep.label()))
+                Some(tr!("episodio {}", "episode {}", vep.label()))
             } else {
                 None
             }

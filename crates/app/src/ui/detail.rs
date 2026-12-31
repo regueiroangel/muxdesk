@@ -5,6 +5,7 @@ use muxdesk_core::{
     CompatStatus, DirectPlayReport, MediaFile, format_bytes, format_channels, format_duration,
     language_name,
 };
+use muxdesk_core::{tr, ts};
 use tokito_ui::Tokens;
 use tokito_ui::components::{ActionVariant, Badge, BadgeVariant, Button, TooltipExt};
 use tokito_ui::icons::ph;
@@ -16,9 +17,12 @@ pub fn show_inspector(ui: &mut egui::Ui, state: &mut AppState) {
         ui.vertical_centered(|ui| {
             ui.add(
                 egui::Label::new(
-                    RichText::new("Selecciona un vídeo para ver sus detalles.")
-                        .size(t.typography.body)
-                        .color(t.colors.muted_foreground),
+                    RichText::new(ts!(
+                        "Selecciona un vídeo para ver sus detalles.",
+                        "Select a video to see its details."
+                    ))
+                    .size(t.typography.body)
+                    .color(t.colors.muted_foreground),
                 )
                 .wrap(),
             );
@@ -66,19 +70,31 @@ pub fn show_inspector(ui: &mut egui::Ui, state: &mut AppState) {
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if Button::new("Vista previa")
+                if Button::new(ts!("Vista previa", "Preview"))
                     .leading_icon(ph::PLAY)
                     .show(ui, &t)
-                    .tooltip(&t, "Vista previa rápida con línea de tiempo (Espacio)")
+                    .tooltip(
+                        &t,
+                        ts!(
+                            "Vista previa rápida con línea de tiempo (Espacio)",
+                            "Quick preview with a timeline (Space)"
+                        ),
+                    )
                     .clicked()
                 {
                     open_preview = true;
                 }
-                if Button::new("Sincronizar subtítulos")
+                if Button::new(ts!("Sincronizar subtítulos", "Sync subtitles"))
                     .variant(ActionVariant::Secondary)
                     .leading_icon(ph::WAVEFORM)
                     .show(ui, &t)
-                    .tooltip(&t, "Panel de forma de onda y sincronización (Ctrl+Shift+S)")
+                    .tooltip(
+                        &t,
+                        ts!(
+                            "Panel de forma de onda y sincronización (Ctrl+Shift+S)",
+                            "Waveform and sync panel (Ctrl+Shift+S)"
+                        ),
+                    )
                     .clicked()
                 {
                     open_sync = true;
@@ -108,7 +124,7 @@ pub fn show_inspector(ui: &mut egui::Ui, state: &mut AppState) {
 
             group(
                 ui,
-                "Vídeo",
+                ts!("Vídeo", "Video"),
                 media
                     .video_tracks
                     .iter()
@@ -153,7 +169,11 @@ pub fn show_inspector(ui: &mut egui::Ui, state: &mut AppState) {
                 icon: TrackIcon::Subtitle,
                 name: language_name(&s.language),
                 detail: if s.is_bitmap {
-                    format!("{}, de imagen", s.codec.to_ascii_uppercase())
+                    tr!(
+                        "{}, de imagen",
+                        "{}, image-based",
+                        s.codec.to_ascii_uppercase()
+                    )
                 } else {
                     s.codec.to_ascii_uppercase()
                 },
@@ -164,15 +184,19 @@ pub fn show_inspector(ui: &mut egui::Ui, state: &mut AppState) {
             let outside = media.external_subtitles.iter().map(|e| TrackLine {
                 icon: TrackIcon::Attachment,
                 name: language_name(&e.detected_language),
-                detail: "En archivo aparte".to_string(),
+                detail: ts!("En archivo aparte", "In a separate file").to_string(),
                 title: Some(e.file_name.clone()),
                 default: false,
                 forced: e.forced,
             });
-            group(ui, "Subtítulos", inside.chain(outside).collect());
             group(
                 ui,
-                "Adjuntos",
+                ts!("Subtítulos", "Subtitles"),
+                inside.chain(outside).collect(),
+            );
+            group(
+                ui,
+                ts!("Adjuntos", "Attachments"),
                 media
                     .attachments
                     .iter()
@@ -208,19 +232,31 @@ fn verdict_card(ui: &mut egui::Ui, t: &Tokens, media: &MediaFile, report: &Direc
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
             let title = match report.status {
-                _ if unreadable => "No se puede leer",
-                CompatStatus::DirectPlay => "Se ve directamente",
-                CompatStatus::DirectStream => "Necesita una conversión ligera",
-                CompatStatus::Transcode => "Hay que recodificarlo",
-                CompatStatus::Unknown => "Sin verificar",
+                _ if unreadable => ts!("No se puede leer", "Unreadable"),
+                CompatStatus::DirectPlay => ts!("Se ve directamente", "Plays directly"),
+                CompatStatus::DirectStream => {
+                    ts!("Necesita una conversión ligera", "Needs a light conversion")
+                }
+                CompatStatus::Transcode => ts!("Hay que recodificarlo", "Needs re-encoding"),
+                CompatStatus::Unknown => ts!("Sin verificar", "Unverified"),
             };
             ui.label(RichText::new(title).size(t.typography.body).color(color));
             let mut lines: Vec<String> = Vec::new();
             if unreadable {
-                lines.push("El archivo puede estar dañado o incompleto.".to_string());
+                lines.push(
+                    ts!(
+                        "El archivo puede estar dañado o incompleto.",
+                        "The file may be damaged or incomplete."
+                    )
+                    .to_string(),
+                );
                 lines.extend(media.parse_warning.clone());
             } else if report.reasons.is_empty() {
-                lines.push(format!("{} lo admite todo.", report.profile_name));
+                lines.push(tr!(
+                    "{} lo admite todo.",
+                    "{} supports everything in it.",
+                    report.profile_name
+                ));
             } else {
                 lines.extend(report.reasons.iter().map(|r| r.message.clone()));
             }
@@ -266,7 +302,10 @@ fn track_line(ui: &mut egui::Ui, t: &Tokens, line: &TrackLine) {
                 .truncate(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (on, text) in [(line.default, "Por defecto"), (line.forced, "Forzado")] {
+                for (on, text) in [
+                    (line.default, ts!("Por defecto", "Default")),
+                    (line.forced, ts!("Forzado", "Forced")),
+                ] {
                     if on {
                         let _ = Badge::new(text)
                             .variant(BadgeVariant::Secondary)
@@ -306,5 +345,5 @@ fn decimal(value: f32, places: usize) -> String {
     let text = format!("{value:.places$}");
     text.trim_end_matches('0')
         .trim_end_matches('.')
-        .replace('.', ",")
+        .replace('.', ts!(",", "."))
 }
