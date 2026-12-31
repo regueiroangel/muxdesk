@@ -601,11 +601,7 @@ fn parse_track_entry<R: Read + Seek>(
         seek_to(reader, child_end)?;
     }
 
-    let raw_lang = language_bcp47
-        .as_deref()
-        .or(language.as_deref())
-        .unwrap_or("und");
-    let normalized_lang = normalize_language(raw_lang);
+    let normalized_lang = resolve_track_language(language_bcp47.as_deref(), language.as_deref());
     let codec = normalize_matroska_codec(&codec_raw);
 
     if chroma.is_none()
@@ -1461,9 +1457,36 @@ fn decode_trimmed_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(trimmed).trim().to_string()
 }
 
+/// `LanguageBCP47` wins over `Language`, unless its code is not usable. The Matroska
+/// specification says a track without any language element is English.
+fn resolve_track_language(bcp47: Option<&str>, legacy: Option<&str>) -> String {
+    if bcp47.is_none() && legacy.is_none() {
+        return "eng".to_string();
+    }
+    [bcp47, legacy]
+        .into_iter()
+        .flatten()
+        .map(normalize_language)
+        .find(|lang| lang != "und")
+        .unwrap_or_else(|| "und".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_language_follows_the_matroska_rules() {
+        assert_eq!(resolve_track_language(None, None), "eng");
+        assert_eq!(resolve_track_language(None, Some("und")), "und");
+        assert_eq!(resolve_track_language(Some("hr"), Some("hrv")), "hrv");
+        assert_eq!(resolve_track_language(Some("ms-MY"), Some("may")), "msa");
+        assert_eq!(resolve_track_language(Some("sk"), Some("slo")), "slk");
+        assert_eq!(resolve_track_language(Some("nb"), Some("nob")), "nor");
+        assert_eq!(resolve_track_language(Some("und"), Some("jpn")), "jpn");
+        // An unknown code keeps its value, so a rule for "und" never touches it.
+        assert_eq!(resolve_track_language(Some("xx"), None), "xx");
+    }
 
     #[test]
     fn parses_avcc_high_profile_extension_bit_depth_and_chroma() {

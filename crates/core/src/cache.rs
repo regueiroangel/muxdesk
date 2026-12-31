@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const CACHE_MAGIC: &[u8; 4] = b"MXDC";
-const CACHE_SCHEMA_VERSION: u32 = 2;
+const CACHE_SCHEMA_VERSION: u32 = 3;
 const HEADER_LEN: usize = 12;
 const CHECKSUM_LEN: usize = 8;
 
