@@ -43,10 +43,10 @@ Descarga desde [Releases](https://github.com/regueiroangel/muxdesk/releases).
 
 | Archivo | Para |
 | --- | --- |
-| `muxdesk-0.1.1-windows-x86_64.zip` | Windows 10/11: aplicación de escritorio y línea de comandos |
-| `muxdesk-0.1.1-linux-x86_64.tar.gz` | Linux: aplicación de escritorio y línea de comandos (glibc 2.35 o posterior) |
-| `muxdesk-cli-0.1.1-linux-x86_64.tar.gz` | Servidores y NAS: solo línea de comandos, estático, sin dependencias |
-| `muxdesk-cli-0.1.1-linux-aarch64.tar.gz` | Lo mismo para ARM64 (Raspberry Pi 4/5 con sistema de 64 bits, NAS ARM) |
+| `muxdesk-0.1.2-windows-x86_64.zip` | Windows 10/11: aplicación de escritorio y línea de comandos |
+| `muxdesk-0.1.2-linux-x86_64.tar.gz` | Linux: aplicación de escritorio y línea de comandos (glibc 2.35 o posterior) |
+| `muxdesk-cli-0.1.2-linux-x86_64.tar.gz` | Servidores y NAS: solo línea de comandos, estático, sin dependencias |
+| `muxdesk-cli-0.1.2-linux-aarch64.tar.gz` | Lo mismo para ARM64 (Raspberry Pi 4/5 con sistema de 64 bits, NAS ARM) |
 
 - **Windows:** descomprime y abre `muxdesk-gui.exe`. El programa no está firmado, así que SmartScreen puede preguntar la primera vez.
 - **Linux:** descomprime y ejecuta `./install.sh`. Se instala para tu usuario en `~/.local`; `./install.sh --uninstall` lo quita.

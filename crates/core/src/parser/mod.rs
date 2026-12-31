@@ -12,7 +12,8 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 /// Inspect a single media file using native pure-Rust container parsers (MKV/WebM/MP4/MOV),
-/// falling back to `ffprobe` ONLY if native parsing is unsupported or fails and `allow_ffprobe_fallback` is true.
+/// falling back to `ffprobe` ONLY if native parsing is unsupported, fails or finds no tracks and
+/// `allow_ffprobe_fallback` is true.
 pub fn inspect_media_file(path: &Path, allow_ffprobe_fallback: bool) -> Result<MediaFile, String> {
     let meta = fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
     let size_bytes = meta.len();
@@ -45,6 +46,11 @@ pub(crate) fn inspect_media_file_with_meta(
     };
 
     match native_result {
+        Some(Ok(media)) if allow_ffprobe_fallback && has_no_tracks(&media) => {
+            Ok(probe_or_keep(media, || {
+                probe_with_ffprobe(path, size_bytes, mtime_secs)
+            }))
+        }
         Some(Ok(media)) => Ok(media),
         Some(Err(native_err)) => {
             if allow_ffprobe_fallback
@@ -64,6 +70,27 @@ pub(crate) fn inspect_media_file_with_meta(
                 ))
             }
         }
+    }
+}
+
+fn has_no_tracks(media: &MediaFile) -> bool {
+    media.video_tracks.is_empty()
+        && media.audio_tracks.is_empty()
+        && media.subtitle_tracks.is_empty()
+}
+
+/// Second opinion about a file where the native parser saw no tracks. Its result stays
+/// when `ffprobe` finds none either.
+fn probe_or_keep(
+    native: MediaFile,
+    probe: impl FnOnce() -> Result<MediaFile, String>,
+) -> MediaFile {
+    match probe() {
+        Ok(mut probed) if !has_no_tracks(&probed) => {
+            probed.parse_warning = Some("Native parser fallback: no tracks found".to_string());
+            probed
+        }
+        _ => native,
     }
 }
 
@@ -116,6 +143,8 @@ struct FfprobeDisposition {
     original: i32,
     #[serde(default)]
     dub: i32,
+    #[serde(default)]
+    attached_pic: i32,
 }
 
 pub fn probe_with_ffprobe(
@@ -193,6 +222,8 @@ pub fn probe_with_ffprobe(
         };
 
         match st.codec_type.as_deref() {
+            // Cover art, not something to play.
+            Some("video") if st.disposition.attached_pic != 0 => {}
             Some("video") => {
                 let mut bit_depth = st
                     .bits_per_raw_sample
@@ -343,4 +374,56 @@ fn infer_chroma_from_pix_fmt(pix_fmt: Option<&str>) -> Option<ChromaFormat> {
         return Some(ChromaFormat::Yuv420);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn media(source: ParserSource, subtitles: usize) -> MediaFile {
+        let track = SubtitleTrack {
+            track_index: 0,
+            stream_index: 0,
+            track_number: 1,
+            codec: "subrip".into(),
+            codec_raw: "subrip".into(),
+            is_bitmap: false,
+            language: "und".into(),
+            title: None,
+            flags: TrackFlags::default(),
+        };
+        MediaFile {
+            path: "/generated/a.mkv".into(),
+            file_name: "a.mkv".into(),
+            size_bytes: 1,
+            mtime_secs: 1,
+            container: ContainerKind::Mkv,
+            duration_ms: None,
+            title: None,
+            video_tracks: Vec::new(),
+            audio_tracks: Vec::new(),
+            subtitle_tracks: vec![track; subtitles],
+            attachments: Vec::new(),
+            external_subtitles: Vec::new(),
+            chapter_count: None,
+            attachment_count: None,
+            parser_source: source,
+            parse_warning: None,
+        }
+    }
+
+    #[test]
+    fn a_file_without_native_tracks_uses_ffprobe_when_it_knows_more() {
+        let native = || media(ParserSource::NativeEbml, 0);
+        let probed = probe_or_keep(native(), || Ok(media(ParserSource::FfprobeFallback, 1)));
+        assert_eq!(probed.parser_source, ParserSource::FfprobeFallback);
+        assert!(probed.parse_warning.is_some());
+
+        for useless in [
+            Ok(media(ParserSource::FfprobeFallback, 0)),
+            Err("no ffprobe".to_string()),
+        ] {
+            assert_eq!(probe_or_keep(native(), || useless), native());
+        }
+    }
 }

@@ -1,11 +1,57 @@
 use crate::{tr, ts};
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// `pid.nanos.counter`: distinct for every temporary file, even when several
+/// workers ask for one within the same clock tick.
+pub(crate) fn unique_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let count = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}.{nanos}.{count}", std::process::id())
+}
+
+/// Write `path` through a new temporary file beside it and a rename, so readers and
+/// crashes only ever see the old or the new content. `private` makes the file readable
+/// by its owner only; otherwise a replaced file keeps its permissions and owner.
+pub(crate) fn write_atomic(path: &Path, content: &[u8], private: bool) -> io::Result<()> {
+    let temp = path.with_file_name(format!(".muxdesk.tmp.{}", unique_suffix()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    // Before writing, so the content is never more readable than the original was.
+    if !private {
+        copy_access(path, &temp);
+    }
+    let result = file
+        .write_all(content)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            // Also replaces an existing file on Windows.
+            fs::rename(&temp, path)
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
+pub(crate) struct FileFingerprint {
     size: u64,
     mtime_secs: u64,
     mtime_nanos: u32,
@@ -37,7 +83,7 @@ pub(crate) fn replacement_marker_path(backup: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn fingerprint(path: &Path) -> Result<FileFingerprint, String> {
+pub(crate) fn fingerprint(path: &Path) -> Result<FileFingerprint, String> {
     let meta = fs::metadata(path).map_err(|e| {
         tr!(
             "no se pudo leer metadatos de {}: {e}",

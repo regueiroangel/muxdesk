@@ -5,7 +5,7 @@ use muxdesk_core::{
     scan_path,
 };
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -214,6 +214,6 @@ fn backups_of_files_with_odd_names_are_found() {
     fs::write(name(b""), "clean").unwrap();
     fs::write(name(b".bak"), "backup").unwrap();
     fs::write(name(b".bak.rollback-meta"), "5 1 0\n").unwrap();
-    let found = find_backups(Path::new(&tmp.0), true);
+    let found = find_backups(&tmp.0, true);
     assert_eq!(found[0].original, name(b""));
 }

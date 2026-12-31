@@ -5,8 +5,8 @@ The command line is a single static file. It runs on any 64-bit Linux, including
 ## Install
 
 ```bash
-tar xzf muxdesk-cli-0.1.1-linux-x86_64.tar.gz
-sudo install -m 755 muxdesk-cli-0.1.1-linux-x86_64/muxdesk /usr/local/bin/
+tar xzf muxdesk-cli-0.1.2-linux-x86_64.tar.gz
+sudo install -m 755 muxdesk-cli-0.1.2-linux-x86_64/muxdesk /usr/local/bin/
 muxdesk tools
 ```
 
@@ -74,13 +74,23 @@ muxdesk jellyfin login http://localhost:8096      # asks for the key
 muxdesk apply /srv/media/tv --drop-image-subs --embed-subs --yes --jellyfin
 ```
 
+The URL check before saving uses `curl` for `https://` addresses, so install `curl` if your Jellyfin is behind HTTPS; a plain `http://` on the LAN needs nothing extra.
+
+On a server, set `MUXDESK_CONFIG_DIR` so the saved key lands where the service can read it, not in your home directory:
+
+```bash
+sudo MUXDESK_CONFIG_DIR=/etc/muxdesk muxdesk jellyfin login http://localhost:8096
+```
+
+Then run the command line with the same variable (the systemd unit below already sets `Environment=MUXDESK_CONFIG_DIR=/etc/muxdesk`). Without it, the key is stored per user in the configuration directory, e.g. `~/.config/muxdesk/jellyfin.toml`.
+
 `muxdesk jellyfin status` shows the saved URL, whether a key is stored and the configured library. It never prints the key.
 
 ## Run it every night
 
 Files that need no change are skipped, and a subtitle is not added again when the video already has a text one in that language, so it is safe to repeat. `--yes` answers the confirmation, because a scheduled job has no terminal.
 
-With systemd, copy the two units in `packaging/systemd/` and adjust the paths inside:
+With systemd, copy the two units from `packaging/systemd/` in the repository — inside the release archives they live in `systemd/` — and adjust the paths inside:
 
 ```bash
 sudo cp packaging/systemd/muxdesk-nightly.{service,timer} /etc/systemd/system/
@@ -106,4 +116,4 @@ The exit code is 0 when everything went well and 1 when any file failed. A file 
 ssh user@server muxdesk mcp
 ```
 
-Point your agent's MCP configuration at that command, or use the CLI with `--json`. The full setup snippets for Claude Desktop, Claude Code, Codex, OpenCode and T3 Code, the tool list and the safe workflow are in [AI agents](agents.md).
+Point your agent's MCP configuration at that command, or use the CLI with `--json`. When you expose the server over SSH, set `MUXDESK_ALLOWED_ROOTS` to confine the agent to your media folders (see [AI agents](agents.md#built-in-guards)). The full setup snippets for Claude Desktop, Claude Code, Codex, OpenCode and T3 Code, the tool list and the safe workflow are in [AI agents](agents.md).

@@ -1,11 +1,14 @@
+use crate::cache::MetadataCache;
+use crate::model::MediaFile;
+use crate::parser::inspect_media_file;
 use crate::tools::ToolAvailability;
 use crate::waveform::WaveformData;
 use crate::{tr, ts};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone)]
 pub struct SyncResult {
@@ -60,6 +63,9 @@ pub fn shift_srt_file(input: &Path, output: &Path, offset_ms: i64) -> Result<Syn
 
 /// Shift all timestamps in a `.srt` or `.ass`/`.ssa` subtitle file by `offset_ms`
 /// and write the result atomically through a temp file in the destination directory.
+///
+/// Only the timestamps change: the text encoding, the line endings and the settings
+/// after the end time of an SRT cue are kept byte for byte.
 pub fn shift_subtitle_file(
     input: &Path,
     output: &Path,
@@ -72,39 +78,22 @@ pub fn shift_subtitle_file(
             input.display()
         )
     })?;
-    let raw = String::from_utf8_lossy(&bytes).into_owned();
-    let format = detect_subtitle_format(input, &raw).ok_or_else(|| {
-        tr!(
-            "formato de subtítulo no soportado para {}",
-            "unsupported subtitle format for {}",
-            input.display()
-        )
-    })?;
+    let text = AsciiView::new(&bytes);
+    let format =
+        detect_subtitle_format(input, &String::from_utf8_lossy(&text.ascii)).ok_or_else(|| {
+            tr!(
+                "formato de subtítulo no soportado para {}",
+                "unsupported subtitle format for {}",
+                input.display()
+            )
+        })?;
 
-    let (content, shifted_cues) = match format {
-        SubtitleFormat::Srt => shift_srt_content(&raw, offset_ms),
-        SubtitleFormat::Ass => shift_ass_content(&raw, offset_ms),
-    };
-
-    let parent = output.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(
-        ".{}.muxdesk.sync.tmp",
-        output
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "subtitle".to_string())
-    ));
-    fs::write(&tmp, content).map_err(|e| {
+    let (content, shifted_cues) = text.shifted(&bytes, format, offset_ms);
+    crate::fsutil::write_atomic(output, &content, false).map_err(|e| {
         tr!(
-            "error escribiendo temporal: {e}",
-            "error writing temporary file: {e}"
-        )
-    })?;
-    fs::rename(&tmp, output).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        tr!(
-            "error moviendo resultado: {e}",
-            "error moving the result: {e}"
+            "error escribiendo {}: {e}",
+            "error writing {}: {e}",
+            output.display()
         )
     })?;
 
@@ -126,88 +115,180 @@ pub fn shift_subtitle_file(
     })
 }
 
-fn shift_srt_content(raw: &str, offset_ms: i64) -> (String, usize) {
-    let ending = detect_line_ending(raw);
-    let mut shifted_cues = 0usize;
-    let mut out_lines = Vec::new();
-
-    for line in raw.lines() {
-        if let Some((start, end)) = line.split_once("-->")
-            && let (Some(s_ms), Some(e_ms)) = (parse_srt_ts(start.trim()), parse_srt_ts(end.trim()))
-        {
-            let new_s = s_ms.saturating_add(offset_ms).max(0);
-            let new_e = e_ms.saturating_add(offset_ms).max(new_s.saturating_add(10));
-            out_lines.push(format!(
-                "{} --> {}",
-                format_srt_ts(new_s),
-                format_srt_ts(new_e)
-            ));
-            shifted_cues += 1;
-            continue;
-        }
-        out_lines.push(line.to_string());
-    }
-
-    let mut content = out_lines.join(ending);
-    if !content.is_empty() && !content.ends_with(ending) {
-        content.push_str(ending);
-    }
-    (content, shifted_cues)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Utf16Order {
+    Little,
+    Big,
 }
 
-fn shift_ass_content(raw: &str, offset_ms: i64) -> (String, usize) {
-    let ending = detect_line_ending(raw);
-    let mut shifted_cues = 0usize;
-    let mut out_lines = Vec::with_capacity(raw.lines().count());
-    for line in raw.lines() {
-        if let Some(shifted) = shift_ass_line(line, offset_ms) {
-            out_lines.push(shifted);
-            shifted_cues += 1;
+fn utf16_order(bytes: &[u8]) -> Option<Utf16Order> {
+    match bytes {
+        [0xFF, 0xFE, ..] => Some(Utf16Order::Little),
+        [0xFE, 0xFF, ..] => Some(Utf16Order::Big),
+        _ => None,
+    }
+}
+
+/// UTF-16 code units, byte order mark included. A stray last byte is left out.
+fn utf16_units(bytes: &[u8], order: Utf16Order) -> impl Iterator<Item = u16> + '_ {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(move |unit| match order {
+            Utf16Order::Little => u16::from_le_bytes(*unit),
+            Utf16Order::Big => u16::from_be_bytes(*unit),
+        })
+}
+
+/// The ASCII side of a subtitle file, which is where its timestamps live. Only those are
+/// ever rewritten, so every other byte survives whatever the encoding of the text is.
+struct AsciiView {
+    /// One byte per code unit, with `0xFF` for the UTF-16 units that are not ASCII.
+    ascii: Vec<u8>,
+    /// Set when each entry of `ascii` stands for two bytes of the file.
+    utf16: Option<Utf16Order>,
+}
+
+impl AsciiView {
+    fn new(bytes: &[u8]) -> Self {
+        let utf16 = utf16_order(bytes);
+        let ascii = match utf16 {
+            Some(order) => utf16_units(bytes, order)
+                .map(|unit| if unit < 0x80 { unit as u8 } else { 0xFF })
+                .collect(),
+            None => bytes.to_vec(),
+        };
+        Self { ascii, utf16 }
+    }
+
+    /// `bytes` with the cue times of every line moved, and how many cues were moved.
+    fn shifted(&self, bytes: &[u8], format: SubtitleFormat, offset_ms: i64) -> (Vec<u8>, usize) {
+        let width = if self.utf16.is_some() { 2 } else { 1 };
+        let mut out = Vec::with_capacity(bytes.len() + 64);
+        let mut copied = 0usize;
+        let mut cues = 0usize;
+        // A byte order mark would hide the first timestamp of the file.
+        let mut line_start = if self.utf16.is_some() {
+            1
+        } else if bytes.starts_with(b"\xEF\xBB\xBF") {
+            3
         } else {
-            out_lines.push(line.to_string());
+            0
+        };
+        while line_start < self.ascii.len() {
+            let rest = &self.ascii[line_start..];
+            let len = rest
+                .iter()
+                .position(|b| matches!(b, b'\n' | b'\r'))
+                .unwrap_or(rest.len());
+            let times = match format {
+                SubtitleFormat::Srt => srt_line_times(&rest[..len]),
+                SubtitleFormat::Ass => ass_line_times(&rest[..len]),
+            };
+            if let Some([start, end]) = times {
+                let (new_start, new_end) = shift_times(start.ms, end.ms, offset_ms);
+                for (time, ms) in [(start, new_start), (end, new_end)] {
+                    let text = match format {
+                        SubtitleFormat::Srt => format_srt_ts(ms),
+                        SubtitleFormat::Ass => format_ass_ts(ms),
+                    };
+                    out.extend_from_slice(&bytes[copied..(line_start + time.span.start) * width]);
+                    match self.utf16 {
+                        None => out.extend_from_slice(text.as_bytes()),
+                        Some(Utf16Order::Little) => out.extend(text.bytes().flat_map(|b| [b, 0])),
+                        Some(Utf16Order::Big) => out.extend(text.bytes().flat_map(|b| [0, b])),
+                    }
+                    copied = (line_start + time.span.end) * width;
+                }
+                cues += 1;
+            }
+            line_start += len + 1;
         }
+        out.extend_from_slice(&bytes[copied..]);
+        (out, cues)
     }
-    let mut content = out_lines.join(ending);
-    if !content.is_empty() && !content.ends_with(ending) {
-        content.push_str(ending);
-    }
-    (content, shifted_cues)
 }
 
-fn shift_ass_line(line: &str, offset_ms: i64) -> Option<String> {
-    let trimmed_start_len = line.len() - line.trim_start().len();
-    let (leading, rest) = line.split_at(trimmed_start_len);
-    let prefix = rest.get(..9)?;
-    if !prefix.eq_ignore_ascii_case("Dialogue:") {
+/// A timestamp and where it sits in its line.
+struct TimeSpan {
+    ms: i64,
+    span: Range<usize>,
+}
+
+/// The timestamp `line` has at `from`, after optional blanks.
+fn time_at(line: &[u8], from: usize) -> Option<TimeSpan> {
+    let blanks = line[from..].iter().take_while(|b| b.is_ascii_whitespace());
+    let start = from + blanks.count();
+    let digits = line[start..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b',' | b'.'));
+    let end = start + digits.count();
+    let ms = parse_hms_timestamp(std::str::from_utf8(&line[start..end]).ok()?)?;
+    Some(TimeSpan {
+        ms,
+        span: start..end,
+    })
+}
+
+/// `HH:MM:SS,mmm --> HH:MM:SS,mmm`, with anything after it.
+fn srt_line_times(line: &[u8]) -> Option<[TimeSpan; 2]> {
+    let arrow = line.windows(3).position(|w| w == b"-->")?;
+    Some([time_at(&line[..arrow], 0)?, time_at(line, arrow + 3)?])
+}
+
+/// `Dialogue: layer,start,end,...` with its ten fields.
+fn ass_line_times(line: &[u8]) -> Option<[TimeSpan; 2]> {
+    let text = line.trim_ascii_start();
+    if !text.get(..9)?.eq_ignore_ascii_case(b"dialogue:") {
         return None;
     }
-    let parts: Vec<&str> = rest.splitn(10, ',').collect();
-    if parts.len() < 10 {
-        return None;
-    }
-    let start_ms = parse_ass_ts(parts[1].trim())?;
-    let end_ms = parse_ass_ts(parts[2].trim())?;
-    let new_s = start_ms.saturating_add(offset_ms).max(0);
-    let new_e = end_ms
+    let mut commas = line
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b',')
+        .map(|(at, _)| at);
+    let (first, second, third) = (commas.next()?, commas.next()?, commas.next()?);
+    // Without the ninth comma the line has no text field.
+    commas.nth(5)?;
+    Some([
+        time_at(&line[..second], first + 1)?,
+        time_at(&line[..third], second + 1)?,
+    ])
+}
+
+/// New start and end of a cue: never before zero and always visible for a moment.
+fn shift_times(start_ms: i64, end_ms: i64, offset_ms: i64) -> (i64, i64) {
+    let start = start_ms.saturating_add(offset_ms).max(0);
+    let end = end_ms
         .saturating_add(offset_ms)
-        .max(new_s.saturating_add(10));
-
-    let mut out = String::with_capacity(line.len() + 8);
-    out.push_str(leading);
-    out.push_str(parts[0]);
-    out.push(',');
-    out.push_str(&format_ass_ts(new_s));
-    out.push(',');
-    out.push_str(&format_ass_ts(new_e));
-    for part in &parts[3..] {
-        out.push(',');
-        out.push_str(part);
-    }
-    Some(out)
+        .max(start.saturating_add(10));
+    (start, end)
 }
 
-fn detect_line_ending(raw: &str) -> &'static str {
-    if raw.contains("\r\n") { "\r\n" } else { "\n" }
+/// Text of a subtitle file: UTF-16 with a byte order mark, UTF-8, or else Windows-1252,
+/// the usual encoding of older Western subtitles.
+fn decode_subtitle_text(bytes: Vec<u8>) -> String {
+    /// Windows-1252 between 0x80 and 0x9F; the rest is Latin-1.
+    const CP1252: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    if let Some(order) = utf16_order(&bytes) {
+        return char::decode_utf16(utf16_units(&bytes, order))
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+    }
+    String::from_utf8(bytes).unwrap_or_else(|e| {
+        e.as_bytes()
+            .iter()
+            .map(|&b| match b {
+                0x80..=0x9F => CP1252[usize::from(b - 0x80)],
+                _ => char::from(b),
+            })
+            .collect()
+    })
 }
 
 /// Read and parse an external `.srt` or `.ass`/`.ssa` subtitle file.
@@ -219,7 +300,7 @@ pub fn parse_subtitle_file(path: &Path) -> Result<SubtitleDocument, String> {
             path.display()
         )
     })?;
-    let content = String::from_utf8_lossy(&bytes).into_owned();
+    let content = decode_subtitle_text(bytes);
     let format = detect_subtitle_format(path, &content).ok_or_else(|| {
         tr!(
             "formato de subtítulo no soportado para {}",
@@ -522,11 +603,7 @@ pub fn cues_near(
 }
 
 fn shift_cue(cue: &SubtitleCue, offset_ms: i64) -> SubtitleCue {
-    let new_s = cue.start_ms.saturating_add(offset_ms).max(0);
-    let new_e = cue
-        .end_ms
-        .saturating_add(offset_ms)
-        .max(new_s.saturating_add(10));
+    let (new_s, new_e) = shift_times(cue.start_ms, cue.end_ms, offset_ms);
     SubtitleCue {
         index: cue.index,
         start_ms: new_s,
@@ -571,6 +648,11 @@ pub fn shift_internal_subtitle_lossless(
             .to_string(),
         });
     }
+
+    // Both are compared with the result before the video is replaced.
+    let allow_ffprobe = tools.ffprobe.available;
+    let source_print = crate::fsutil::fingerprint(video_path)?;
+    let source_media = inspect_media_file(video_path, allow_ffprobe)?;
 
     let temp_output = build_video_temp_path(video_path);
     let temp_dir = temp_output
@@ -662,14 +744,28 @@ pub fn shift_internal_subtitle_lossless(
         })
         .count();
 
-    let backup_path = match crate::fsutil::safe_replace_file(video_path, &temp_output, keep_backup)
-    {
+    let replaced = verify_shifted_video(&source_media, &temp_output, allow_ffprobe)
+        .and_then(|()| {
+            if crate::fsutil::fingerprint(video_path)? == source_print {
+                return Ok(());
+            }
+            Err(ts!(
+                "el vídeo cambió mientras se procesaba; no se ha reemplazado",
+                "the video changed while it was being processed; it was not replaced"
+            )
+            .to_string())
+        })
+        .and_then(|()| crate::fsutil::safe_replace_file(video_path, &temp_output, keep_backup));
+    let backup_path = match replaced {
         Ok(backup) => backup,
         Err(e) => {
             let _ = fs::remove_file(&temp_output);
             return Err(e);
         }
     };
+    if let Ok(cache) = MetadataCache::open_default() {
+        let _ = cache.invalidate(video_path);
+    }
 
     let mut full_log = tr!(
         "Subtítulo interno {sub_stream_index} desplazado {offset_ms:+} ms mediante stream copy (vídeo/audio intactos).",
@@ -698,6 +794,43 @@ pub fn shift_internal_subtitle_lossless(
     })
 }
 
+/// The new video must have the tracks of the original and, if it had one, a duration.
+fn verify_shifted_video(
+    source: &MediaFile,
+    temp_output: &Path,
+    allow_ffprobe: bool,
+) -> Result<(), String> {
+    let result = inspect_media_file(temp_output, allow_ffprobe).map_err(|e| {
+        tr!(
+            "no se pudieron leer las cabeceras del archivo generado: {e}",
+            "could not read the headers of the new file: {e}"
+        )
+    })?;
+    let tracks = |media: &MediaFile| {
+        [
+            media.video_tracks.len(),
+            media.audio_tracks.len(),
+            media.subtitle_tracks.len(),
+        ]
+    };
+    let (expected, found) = (tracks(source), tracks(&result));
+    if expected != found {
+        return Err(tr!(
+            "el archivo generado no tiene las mismas pistas de vídeo, audio y subtítulos (esperadas {expected:?}, encontradas {found:?}); original intacto",
+            "the new file does not have the same video, audio and subtitle tracks (expected {expected:?}, found {found:?}); original untouched"
+        ));
+    }
+    let has_duration = |media: &MediaFile| media.duration_ms.is_some_and(|ms| ms > 0);
+    if has_duration(source) && !has_duration(&result) {
+        return Err(ts!(
+            "el archivo generado no tiene duración; original intacto",
+            "the new file has no duration; original untouched"
+        )
+        .to_string());
+    }
+    Ok(())
+}
+
 fn build_video_temp_path(source: &Path) -> PathBuf {
     let parent = source.parent().unwrap_or_else(|| Path::new("."));
     let stem = source
@@ -708,12 +841,8 @@ fn build_video_temp_path(source: &Path) -> PathBuf {
         .extension()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "mkv".to_string());
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    parent.join(format!(".{stem}.muxdesk.sync.tmp.{pid}.{nanos}.{ext}"))
+    let unique = crate::fsutil::unique_suffix();
+    parent.join(format!(".{stem}.muxdesk.sync.tmp.{unique}.{ext}"))
 }
 
 /// Invoke `alass` (if installed) to auto-align an external subtitle against a video/reference.
@@ -806,11 +935,6 @@ fn propose_with_alass(
         .path
         .clone()
         .unwrap_or_else(|| PathBuf::from("alass"));
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
     let ext = source
         .extension()
         .and_then(|e| e.to_str())
@@ -819,7 +943,10 @@ fn propose_with_alass(
             SubtitleFormat::Srt => "srt",
             SubtitleFormat::Ass => "ass",
         });
-    let tmp_output = std::env::temp_dir().join(format!("muxdesk_alass_{pid}_{nanos}.{ext}"));
+    let tmp_output = std::env::temp_dir().join(format!(
+        "muxdesk_alass_{}.{ext}",
+        crate::fsutil::unique_suffix()
+    ));
 
     let out = crate::tools::command(&alass_bin)
         .arg(video_path)
@@ -937,6 +1064,11 @@ fn propose_with_correlation(
     };
     let max_lag = raw_max_lag.min((n as i64 - 1).max(0));
 
+    // Over the whole masks, not just the part that overlaps at each lag: otherwise a
+    // single pair of active bins touching at an extreme lag would be a perfect match.
+    let energy = |mask: &[f32]| mask.iter().map(|&v| f64::from(v * v)).sum::<f64>();
+    let norm = (energy(&audio_mask) * energy(&subtitle_mask)).sqrt();
+
     let mut best_lag: i64 = 0;
     let mut best_score: f64 = -1.0;
 
@@ -953,6 +1085,7 @@ fn propose_with_correlation(
                 lag,
                 &audio_mask,
                 &subtitle_mask,
+                norm,
                 &mut best_lag,
                 &mut best_score,
             );
@@ -964,6 +1097,7 @@ fn propose_with_correlation(
                 lag,
                 &audio_mask,
                 &subtitle_mask,
+                norm,
                 &mut best_lag,
                 &mut best_score,
             );
@@ -974,6 +1108,7 @@ fn propose_with_correlation(
                 max_lag,
                 &audio_mask,
                 &subtitle_mask,
+                norm,
                 &mut best_lag,
                 &mut best_score,
             );
@@ -986,6 +1121,7 @@ fn propose_with_correlation(
                 lag,
                 &audio_mask,
                 &subtitle_mask,
+                norm,
                 &mut best_lag,
                 &mut best_score,
             );
@@ -1101,10 +1237,11 @@ fn consider_lag(
     lag: i64,
     audio: &[f32],
     subtitles: &[f32],
+    norm: f64,
     best_lag: &mut i64,
     best_score: &mut f64,
 ) {
-    let score = lag_score(audio, subtitles, lag);
+    let score = lag_score(audio, subtitles, lag, norm);
     let score_eps = 1e-9;
     let better = score > *best_score + score_eps
         || ((score - *best_score).abs() <= score_eps && lag.abs() < best_lag.abs());
@@ -1114,28 +1251,19 @@ fn consider_lag(
     }
 }
 
-fn lag_score(audio: &[f32], subtitles: &[f32], lag: i64) -> f64 {
+/// Similarity in `0.0..=1.0` of the masks with the subtitles moved by `lag` bins.
+/// Activity pushed out of the audio counts as not matching.
+fn lag_score(audio: &[f32], subtitles: &[f32], lag: i64, norm: f64) -> f64 {
     let n = audio.len() as i64;
     let start = lag.max(0);
     let end = (n + lag).min(n);
-    if start >= end {
+    if start >= end || norm <= 0.0 {
         return 0.0;
     }
-    let mut dot = 0.0_f64;
-    let mut norm_a = 0.0_f64;
-    let mut norm_s = 0.0_f64;
-    for t in start..end {
-        let a = audio[t as usize] as f64;
-        let s = subtitles[(t - lag) as usize] as f64;
-        dot += a * s;
-        norm_a += a * a;
-        norm_s += s * s;
-    }
-    if norm_a <= 0.0 || norm_s <= 0.0 {
-        0.0
-    } else {
-        (dot / (norm_a.sqrt() * norm_s.sqrt())).clamp(0.0, 1.0)
-    }
+    let dot: f64 = (start..end)
+        .map(|t| f64::from(audio[t as usize] * subtitles[(t - lag) as usize]))
+        .sum();
+    (dot / norm).clamp(0.0, 1.0)
 }
 
 fn median_i64(values: &[i64]) -> i64 {
@@ -1227,4 +1355,114 @@ fn format_ass_ts(total_ms: i64) -> String {
     let m = (total_s / 60) % 60;
     let h = total_s / 3600;
     format!("{h}:{m:02}:{s:02}.{cs:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shift(content: &[u8], format: SubtitleFormat, offset_ms: i64) -> (Vec<u8>, usize) {
+        AsciiView::new(content).shifted(content, format, offset_ms)
+    }
+
+    fn utf16(text: &str, to_bytes: fn(u16) -> [u8; 2]) -> Vec<u8> {
+        format!("\u{feff}{text}")
+            .encode_utf16()
+            .flat_map(to_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn srt_shift_changes_nothing_but_the_times() {
+        // Windows-1252 text, mixed line endings, cue settings and no final newline.
+        let source = b"1\r\n00:00:01,500 --> 00:00:03,000  X1:10 X2:20\r\n\xBFQu\xE9 ma\xF1ana? \x80\r\n\r\n2\n00:00:05.000-->00:00:06,250\t{\\an8}\nfin --> no";
+        let (shifted, cues) = shift(source, SubtitleFormat::Srt, 1250);
+        assert_eq!(cues, 2);
+        let expected = b"1\r\n00:00:02,750 --> 00:00:04,250  X1:10 X2:20\r\n\xBFQu\xE9 ma\xF1ana? \x80\r\n\r\n2\n00:00:06,250-->00:00:07,500\t{\\an8}\nfin --> no";
+        assert_eq!(shifted, expected);
+        // Never before zero, and still visible.
+        let (clamped, _) = shift(b"00:00:01,000 --> 00:00:02,000", SubtitleFormat::Srt, -9000);
+        assert_eq!(clamped, b"00:00:00,000 --> 00:00:00,010");
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_cue() {
+        let (shifted, cues) = shift(
+            b"\xEF\xBB\xBF00:00:01,000 --> 00:00:02,000\nHola",
+            SubtitleFormat::Srt,
+            500,
+        );
+        assert_eq!(cues, 1);
+        assert_eq!(shifted, b"\xEF\xBB\xBF00:00:01,500 --> 00:00:02,500\nHola");
+    }
+
+    #[test]
+    fn utf16_files_keep_their_encoding() {
+        let srt = |a: &str, b: &str| format!("1\r\n{a} --> {b} X1:0\r\n¿Mañana? 日本 🎬\r\n");
+        for to_bytes in [u16::to_le_bytes, u16::to_be_bytes] {
+            let source = utf16(&srt("00:00:01,000", "00:00:02,000"), to_bytes);
+            let (shifted, cues) = shift(&source, SubtitleFormat::Srt, 500);
+            assert_eq!(cues, 1);
+            assert_eq!(
+                shifted,
+                utf16(&srt("00:00:01,500", "00:00:02,500"), to_bytes)
+            );
+            let doc = parse_subtitle_str(&decode_subtitle_text(source), SubtitleFormat::Srt);
+            assert_eq!(doc.cues[0].text, "¿Mañana? 日本 🎬");
+        }
+    }
+
+    #[test]
+    fn ass_shift_changes_nothing_but_the_times() {
+        let source = b"[Events]\r\nDialogue: 0, 0:00:01.00,0:00:02.50 ,Default,,0,0,0,,{\\i1}\xA1Ma\xF1ana, s\xED!\r\nComment: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,x\r\nDialogue: 0,0:00:01.00,0:00:02.50,short\r\n";
+        let (shifted, cues) = shift(source, SubtitleFormat::Ass, 500);
+        assert_eq!(cues, 1);
+        let expected = b"[Events]\r\nDialogue: 0, 0:00:01.50,0:00:03.00 ,Default,,0,0,0,,{\\i1}\xA1Ma\xF1ana, s\xED!\r\nComment: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,x\r\nDialogue: 0,0:00:01.00,0:00:02.50,short\r\n";
+        assert_eq!(shifted, expected);
+    }
+
+    #[test]
+    fn windows_1252_text_is_readable() {
+        let text = decode_subtitle_text(b"\xBFQu\xE9 ma\xF1ana? 5 \x80 \x93x\x94".to_vec());
+        assert_eq!(text, "¿Qué mañana? 5 € “x”");
+    }
+
+    #[test]
+    fn touching_edges_do_not_beat_the_real_alignment() {
+        // One bin is 100 ms. The dialogue is one second late, and the audio also has a
+        // click in its first bin that the last subtitle bin can reach at an extreme lag.
+        let mut peaks = vec![0.0_f32; 100];
+        peaks[0] = 1.0;
+        for range in [40..48, 60..65, 80..93] {
+            // One silent bin per line, so the real match is good but not perfect.
+            peaks[range.start + 1..range.end].fill(1.0);
+        }
+        let cue = |start: i64, end: i64| SubtitleCue {
+            index: 1,
+            start_ms: start * 100,
+            end_ms: end * 100,
+            text: "x".into(),
+        };
+        let doc = SubtitleDocument {
+            format: SubtitleFormat::Srt,
+            cues: vec![cue(30, 38), cue(50, 55), cue(70, 83)],
+            raw_content: String::new(),
+            source_path: None,
+        };
+        let wave = |peaks: Vec<f32>| WaveformData {
+            duration_ms: 10_000,
+            sample_rate_hz: 10,
+            peaks,
+            audio_stream_index: 0,
+        };
+        let real = propose_with_correlation(&doc, &wave(peaks), 9_900).unwrap();
+        assert_eq!(real.offset_ms, 1000, "{}", real.notes);
+        assert!(real.confidence > 0.9);
+
+        // Only the click: whatever touches it is not a trustworthy match.
+        let mut click = vec![0.0_f32; 100];
+        click[0] = 1.0;
+        let spurious = propose_with_correlation(&doc, &wave(click), 9_900).unwrap();
+        assert!(spurious.confidence < 0.3, "{}", spurious.notes);
+    }
 }

@@ -193,27 +193,48 @@ fn language_select(
     }
 }
 
+/// Confirmation when applying without backups would delete the originals. Drawn
+/// over the whole window, whatever tab is open.
+pub fn show_no_backup_dialog(ctx: &egui::Context, state: &mut AppState) {
+    let Some(pending) = state.pending_apply_without_backup.clone() else {
+        return;
+    };
+    let t = tokito_ui::theme::tokens(ctx);
+    let mut open = true;
+    let out = AlertDialog::new(
+        "confirm_no_backup",
+        ts!(
+            "¿Aplicar sin copia de seguridad?",
+            "Apply without a backup?"
+        ),
+    )
+    .description(tr!(
+        "{} en {}. Los originales se eliminarán permanentemente. Esta acción no se puede deshacer.",
+        "{} in {}. The originals will be deleted permanently. This cannot be undone.",
+        count_of(
+            pending.file_count,
+            ts!("archivo", "file"),
+            ts!("archivos", "files")
+        ),
+        pending.folder.display()
+    ))
+    .action(
+        ts!("Aplicar y borrar originales", "Apply and delete originals"),
+        ActionTone::Destructive,
+    )
+    .cancel(ts!("Cancelar", "Cancel"))
+    .open(&mut open)
+    .show(ctx, &t);
+    if out.confirmed {
+        state.confirm_apply_without_backup();
+    } else if !open {
+        state.pending_apply_without_backup = None;
+    }
+}
+
 pub fn show_batch_editor(ui: &mut egui::Ui, state: &mut AppState) {
     state.recompute_dry_run_if_needed();
     let t = tokito_ui::theme::tokens(ui.ctx());
-
-    // Confirmation when applying without backups would permanently delete originals.
-    if state.pending_apply_without_backup {
-        let mut open = state.pending_apply_without_backup;
-        let out = AlertDialog::new("confirm_no_backup", ts!("¿Aplicar sin copia de seguridad?", "Apply without a backup?"))
-            .description(
-                ts!("Los archivos originales se eliminarán permanentemente. Esta acción no se puede deshacer.", "The original files will be deleted permanently. This cannot be undone."),
-            )
-            .action(ts!("Aplicar y borrar originales", "Apply and delete originals"), ActionTone::Destructive)
-            .cancel(ts!("Cancelar", "Cancel"))
-            .open(&mut open)
-            .show(ui.ctx(), &t);
-        state.pending_apply_without_backup = open;
-        if out.confirmed {
-            state.pending_apply_without_backup = false;
-            state.start_batch_remux();
-        }
-    }
 
     // The footer takes the height it needs; the options scroll above it.
     egui::Panel::bottom("muxdesk_batch_footer")
@@ -824,11 +845,8 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
             "Instala ffmpeg o mkvmerge para aplicar cambios.",
             "Install ffmpeg or mkvmerge to apply changes."
         ))
-    } else if state.backups_busy {
-        Some(ts!(
-            "Esperando a que terminen las copias de seguridad…",
-            "Waiting for the backups to finish…"
-        ))
+    } else if let Some(reason) = state.mutation_blocked_reason() {
+        Some(reason)
     } else if changed_plans == 0 {
         Some(ts!(
             "Todavía no hay cambios que aplicar.",
@@ -942,19 +960,21 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
             apply_clicked = disabled_reason.is_none() && btn.clicked();
         }
         if any_backup {
+            let blocked = state.mutation_blocked_reason();
             undo_clicked = Button::new(ts!("Deshacer", "Undo"))
                 .variant(ActionVariant::Secondary)
                 .leading_icon(ph::ARROW_COUNTER_CLOCKWISE)
-                .disabled(state.backups_busy)
+                .disabled(blocked.is_some())
                 .show(ui, t)
                 .tooltip(
                     t,
-                    ts!(
+                    blocked.unwrap_or(ts!(
                         "Restaurar los originales desde las copias de seguridad",
                         "Restore the originals from the backups"
-                    ),
+                    )),
                 )
-                .clicked();
+                .clicked()
+                && blocked.is_none();
         }
     });
     if finished && !any_backup {
@@ -986,14 +1006,14 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
         );
     }
     if undo_clicked {
-        state.rollback_all_outcomes();
+        state.start_undo_last_batch();
     }
     if apply_clicked {
         state.sync_rule_from_draft();
         if state.rule.keep_backup {
             state.start_batch_remux();
         } else {
-            state.pending_apply_without_backup = true;
+            state.request_apply_without_backup();
         }
     }
 }

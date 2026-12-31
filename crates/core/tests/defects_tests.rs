@@ -1,17 +1,22 @@
+#[cfg(unix)]
+use muxdesk_core::rollback_backup;
 use muxdesk_core::{
     AudioTrack, BatchRule, ChromaFormat, ClipPreset, ClipRequest, CompatStatus, ContainerKind,
     MediaFile, ParserSource, RemuxOptions, ScanOptions, SubtitleTrack, ToolAvailability,
     TrackFlags, VideoTrack, builtin_profiles, evaluate_directplay, execute_plan, export_clip,
-    find_profile, inspect_media_file, plan_file, rollback_backup, scan_directory,
+    find_profile, inspect_media_file, plan_file, scan_directory,
 };
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::{Arc, atomic::AtomicBool};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -165,6 +170,7 @@ fn video_only_media(codec: &str, bit_depth: Option<u8>, chroma: Option<ChromaFor
     }
 }
 
+#[cfg(unix)]
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }

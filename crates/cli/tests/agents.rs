@@ -57,11 +57,16 @@ impl Library {
         path
     }
 
+    /// Set through `MUXDESK_CONFIG_DIR`, the only way that works on every system.
+    fn config_dir(&self) -> PathBuf {
+        self.home.join("cfg")
+    }
+
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_muxdesk"));
         cmd.env("MUXDESK_LANG", "en")
             .env("HOME", &self.home)
-            .env("XDG_CONFIG_HOME", self.home.join("config"))
+            .env("MUXDESK_CONFIG_DIR", self.config_dir())
             .env("XDG_CACHE_HOME", self.home.join("cache"));
         cmd
     }
@@ -132,7 +137,7 @@ impl Library {
     }
 
     fn save_jellyfin(&self, url: &str) {
-        let dir = self.home.join("config/muxdesk");
+        let dir = self.config_dir();
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("jellyfin.toml"),
@@ -150,6 +155,23 @@ impl Drop for Library {
 
 const SECRET: &str = "s3cret-key";
 const SRT: &str = "1\n00:00:00,200 --> 00:00:01,000\nHello\n";
+
+/// A server that answers one request, and what it received.
+fn serve_one() -> (String, std::thread::JoinHandle<String>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let request = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .unwrap();
+        text(&buf[..n])
+    });
+    (url, request)
+}
 
 fn lines(messages: &[Value]) -> Vec<u8> {
     let lines: String = messages.iter().map(|m| format!("{m}\n")).collect();
@@ -506,16 +528,17 @@ fn one_file_with_an_odd_name_does_not_break_the_json() {
     let root = s(&lib.root);
     assert_eq!(lib.json(&["scan", root]).as_array().unwrap().len(), 2);
     assert_eq!(lib.json(&["check", root]).as_array().unwrap().len(), 2);
-    // Remuxing such a name is not supported: it fails on its own and stays as it was.
     let original = fs::read(&odd).unwrap();
-    let applied = lib.run(&["apply", root, "--relabel", "und=en", "--yes", "--json"]);
-    assert!(json_error(&applied).contains("1 file(s)"));
-    let applied: Value = serde_json::from_slice(&applied.stdout).expect("json");
+    let applied = lib.json(&["apply", root, "--relabel", "und=en", "--yes"]);
     assert_eq!(
         (&applied["succeeded"], &applied["failed"]),
-        (&json!(1), &json!(1))
+        (&json!(2), &json!(0))
     );
-    assert_eq!(fs::read(&odd).unwrap(), original);
+    assert_ne!(fs::read(&odd).unwrap(), original);
+    let scanned = lib.json(&["scan", root]);
+    for file in scanned.as_array().unwrap() {
+        assert_eq!(file["audio_tracks"][0]["language"], "eng", "{file}");
+    }
 }
 
 #[test]
@@ -783,22 +806,6 @@ fn mcp_sync_and_clip() {
 
 #[test]
 fn mcp_sends_the_jellyfin_key_only_to_the_saved_server() {
-    use std::io::Read;
-    use std::net::TcpListener;
-    let serve_one = || {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let request = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap();
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                .unwrap();
-            text(&buf[..n])
-        });
-        (url, request)
-    };
     let lib = Library::new("key");
 
     let (stranger, request) = serve_one();
@@ -824,4 +831,376 @@ fn mcp_sends_the_jellyfin_key_only_to_the_saved_server() {
     assert!(!answer.to_string().contains(SECRET));
     let injected = json!({"action": "refresh", "library_id": "x HTTP/1.1\r\nEvil: 1"});
     lib.tool_error("muxdesk_jellyfin", injected);
+}
+
+#[test]
+fn cli_sends_the_jellyfin_key_only_to_the_saved_server() {
+    let lib = Library::new("cli_key");
+    let video = lib.video("a.mp4");
+    lib.save_jellyfin("http://127.0.0.1:9");
+
+    for action in ["test", "refresh"] {
+        let (stranger, request) = serve_one();
+        lib.json(&["jellyfin", action, "--url", &stranger]);
+        assert!(!request.join().unwrap().contains(SECRET), "{action}");
+    }
+    let (stranger, request) = serve_one();
+    let args = ["apply", s(&video), "--relabel", "und=en", "--yes"];
+    let applied = lib.json(&[&args[..], &["--jellyfin", "--jellyfin-url", &stranger]].concat());
+    assert_eq!(applied["jellyfin"]["refreshed"], true);
+    let request = request.join().unwrap();
+    assert!(request.starts_with("POST /Library/Refresh") && !request.contains(SECRET));
+
+    // A key given for that server is used.
+    let (stranger, request) = serve_one();
+    lib.json(&["jellyfin", "test", "--url", &stranger, "--key", "other"]);
+    let request = request.join().unwrap();
+    assert!(request.contains("other") && !request.contains(SECRET));
+
+    // The saved server written another way is still the saved server.
+    let (saved, request) = serve_one();
+    lib.save_jellyfin(&saved);
+    lib.json(&["jellyfin", "test", "--url", &format!("{saved}/")]);
+    assert!(request.join().unwrap().contains(SECRET));
+}
+
+#[test]
+fn jellyfin_login_enables_the_connection() {
+    let lib = Library::new("login");
+    let (url, request) = serve_one();
+    let mut child = lib
+        .command()
+        .args(["jellyfin", "login", &url, "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn login");
+    let key = format!("{SECRET}\n");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(key.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().expect("login output");
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!text(&out.stdout).contains(SECRET));
+    assert!(request.join().unwrap().contains(SECRET));
+
+    let status = lib.json(&["jellyfin", "status"]);
+    assert_eq!(status["base_url"], url);
+    assert_eq!(
+        (&status["enabled"], &status["configured"]),
+        (&json!(true), &json!(true))
+    );
+}
+
+#[test]
+fn sync_output_never_replaces_the_wrong_file() {
+    let lib = Library::new("sync_out");
+    let video = lib.video("a.mp4");
+    let srt = lib.root.join("a.srt");
+    fs::write(&srt, SRT).unwrap();
+    let shift = |extra: &[&str]| {
+        let args = ["sync", s(&video), s(&srt), "--offset-ms", "500", "--json"];
+        lib.run(&[&args[..], extra].concat())
+    };
+
+    for name in [".bashrc", "config.toml", "run.sh", ".srt", "b.mkv"] {
+        let out = lib.root.join(name);
+        for extra in [
+            &["--out", s(&out)][..],
+            &["--out", s(&out), "--overwrite"],
+            &["--out", s(&out), "--dry-run"],
+        ] {
+            assert!(json_error(&shift(extra)).contains(name));
+        }
+        assert!(!out.exists(), "{name}");
+    }
+
+    let new = lib.root.join("new.srt");
+    assert!(shift(&["--out", s(&new)]).status.success());
+    assert!(fs::read_to_string(&new).unwrap().contains("00:00:00,700"));
+    assert_eq!(fs::read_to_string(&srt).unwrap(), SRT);
+
+    let other = lib.root.join("other.SRT");
+    fs::write(&other, "mine").unwrap();
+    assert!(json_error(&shift(&["--out", s(&other)])).contains("--overwrite"));
+    let mut call = json!({
+        "video": s(&video), "subtitle": s(&srt), "offset_ms": 500, "out": s(&other), "confirm": true,
+    });
+    let error = lib.tool_error("muxdesk_sync", call.clone());
+    assert!(error.contains("overwrite: true"), "{error}");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "mine");
+    call["overwrite"] = json!(true);
+    lib.tool("muxdesk_sync", call);
+    assert!(fs::read_to_string(&other).unwrap().contains("00:00:00,700"));
+    fs::write(&other, "mine").unwrap();
+    assert!(shift(&["--out", s(&other), "--overwrite"]).status.success());
+    assert!(fs::read_to_string(&other).unwrap().contains("00:00:00,700"));
+
+    // The subtitle itself, however its path is written, is an in-place sync.
+    let same = lib.root.join("..").join("media").join("a.srt");
+    assert!(shift(&["--out", s(&same)]).status.success());
+    assert!(fs::read_to_string(&srt).unwrap().contains("00:00:00,700"));
+}
+
+#[test]
+fn sync_rejects_options_that_contradict_the_internal_subtitle() {
+    let lib = Library::new("sync_flags");
+    let video = lib.root.join("a.mkv");
+    let srt = lib.root.join("a.srt");
+    fs::write(&video, "x").unwrap();
+    fs::write(&srt, SRT).unwrap();
+    let out = lib.root.join("b.srt");
+    let internal = ["--internal-sub", "0", "--offset-ms", "1", "--json"];
+    let both = lib.run(&[&["sync", s(&video), s(&srt)], &internal[..]].concat());
+    assert!(json_error(&both).contains("not both"));
+    let with_out = lib.run(&[&["sync", s(&video), "--out", s(&out)], &internal[..]].concat());
+    assert!(json_error(&with_out).contains("--out"));
+    assert_eq!(fs::read(&video).unwrap(), b"x");
+    assert_eq!(fs::read_to_string(&srt).unwrap(), SRT);
+    assert!(!out.exists());
+}
+
+#[test]
+fn mcp_negotiates_the_protocol_version() {
+    let lib = Library::new("versions");
+    for (asked, answered) in [
+        (json!("2025-06-18"), "2025-06-18"),
+        (json!("2025-03-26"), "2025-03-26"),
+        (json!("2024-11-05"), "2024-11-05"),
+        (json!("2099-01-01"), "2025-03-26"),
+        (json!("nonsense"), "2025-03-26"),
+        (json!(7), "2025-03-26"),
+    ] {
+        let answers = lib.mcp(&[json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": asked}})]);
+        assert_eq!(answers[0]["result"]["protocolVersion"], answered, "{asked}");
+    }
+}
+
+#[test]
+fn mcp_rejects_invalid_envelopes() {
+    let lib = Library::new("envelope");
+    let bad = [
+        json!({"id": 1, "method": "ping"}),
+        json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}),
+        json!({"jsonrpc": 2.0, "id": 1, "method": "ping"}),
+        json!({"method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": true, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": [1], "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": {"a": 1}, "method": "ping"}),
+        json!("ping"),
+    ];
+    let answers = lib.mcp(&bad);
+    assert_eq!(answers.len(), bad.len());
+    for (sent, answer) in bad.iter().zip(&answers) {
+        assert_eq!(answer["error"]["code"], -32600, "{sent}");
+        assert_eq!(answer["error"]["message"], "Invalid Request", "{sent}");
+        assert!(answer.get("id").is_some_and(Value::is_null), "{sent}");
+    }
+    let good = lib.mcp(&[
+        json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": "x", "method": "ping"}),
+    ]);
+    assert!(good.iter().all(|a| a["result"] == json!({})));
+}
+
+#[test]
+fn mcp_refuses_endless_lines_and_goes_on() {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let lib = Library::new("long_line");
+    let ping = |id: u32| json!({"jsonrpc": "2.0", "id": id, "method": "ping"}).to_string();
+    let padded = |id: u32, length: usize| {
+        let mut line = ping(id).into_bytes();
+        line.resize(length, b' ');
+        line.push(b'\n');
+        line
+    };
+    // As long as allowed, too long by one byte, much too long, and without an end.
+    let mut input = [padded(1, LIMIT), padded(2, LIMIT + 1)].concat();
+    input.extend(padded(3, 3 * LIMIT));
+    input.extend(format!("{}\n", ping(4)).into_bytes());
+    input.extend(vec![b'x'; 2 * LIMIT]);
+    let answers = lib.mcp_raw(&input);
+    assert_eq!(answers.len(), 5);
+    assert_eq!(
+        (&answers[0]["id"], &answers[3]["id"]),
+        (&json!(1), &json!(4))
+    );
+    for refused in [1, 2, 4] {
+        assert_eq!(answers[refused]["error"]["code"], -32700);
+        assert_eq!(answers[refused]["id"], Value::Null);
+    }
+}
+
+#[test]
+fn mcp_stays_inside_the_allowed_roots() {
+    let lib = Library::new("roots");
+    let video = lib.video("a.mp4");
+    let srt = lib.root.join("a.srt");
+    fs::write(&srt, SRT).unwrap();
+    let outside = lib.home.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let (movie, sub) = (outside.join("b.mp4"), outside.join("b.srt"));
+    fs::copy(&video, &movie).unwrap();
+    fs::write(&sub, SRT).unwrap();
+    let rule = outside.join("rule.toml");
+    fs::write(&rule, "name = \"private\"\n").unwrap();
+    // Its name starts like the allowed folder.
+    let sibling = lib.root.with_file_name("media-private");
+    fs::create_dir_all(&sibling).unwrap();
+
+    let ask = |roots: &[&Path], name: &str, arguments: &Value| {
+        let mut server = lib.command();
+        server.current_dir(&lib.root).env(
+            "MUXDESK_ALLOWED_ROOTS",
+            std::env::join_paths(roots).unwrap(),
+        );
+        let answers = lib.mcp_with(server, &lines(&[call(1, name, arguments.clone())]));
+        answers[0]["result"].clone()
+    };
+    let root = [lib.root.as_path()];
+    let up = lib.root.join("..").join("home").join("outside");
+    let new = |folder: &Path| folder.join("new.srt");
+    let clip = |out: &Path| json!({"video": s(&video), "start": 0, "end": 1, "preset": "lossless", "out": s(out)});
+    let shift = |video: &Path, sub: &Path, out: &Path| json!({"video": s(video), "subtitle": s(sub), "offset_ms": 1, "out": s(out), "confirm": true});
+
+    for (name, key, arguments) in [
+        ("muxdesk_scan", "path", json!({"path": s(&outside)})),
+        ("muxdesk_scan", "path", json!({"path": s(&up)})),
+        ("muxdesk_scan", "path", json!({"path": ".."})),
+        ("muxdesk_scan", "path", json!({"path": s(&sibling)})),
+        ("muxdesk_scan", "path", json!({"path": "/does/not/exist"})),
+        ("muxdesk_check", "path", json!({"path": s(&movie)})),
+        (
+            "muxdesk_check",
+            "profile",
+            json!({"path": s(&lib.root), "profile": s(&rule)}),
+        ),
+        ("muxdesk_plan", "path", json!({"path": s(&movie)})),
+        (
+            "muxdesk_plan",
+            "rule_path",
+            json!({"path": s(&lib.root), "rule_path": s(&rule)}),
+        ),
+        (
+            "muxdesk_apply",
+            "path",
+            json!({"path": s(&movie), "relabel": ["und=en"], "confirm": true}),
+        ),
+        ("muxdesk_backups", "path", json!({"path": s(&outside)})),
+        (
+            "muxdesk_undo",
+            "path",
+            json!({"path": s(&outside), "confirm": true}),
+        ),
+        (
+            "muxdesk_sync",
+            "video",
+            shift(&movie, &srt, &new(&lib.root)),
+        ),
+        (
+            "muxdesk_sync",
+            "subtitle",
+            shift(&video, &sub, &new(&lib.root)),
+        ),
+        ("muxdesk_sync", "out", shift(&video, &srt, &new(&outside))),
+        ("muxdesk_sync", "out", shift(&video, &srt, &new(&up))),
+        ("muxdesk_clip", "out", clip(&up.join("c.mp4"))),
+        ("muxdesk_clip", "out", clip(&outside.join("c.mp4"))),
+    ] {
+        let result = ask(&root, name, &arguments);
+        let error = result["structuredContent"]["error"].as_str().unwrap_or("");
+        assert!(
+            error.starts_with(&format!("'{key}' is outside")),
+            "{name} {arguments}: {result}"
+        );
+    }
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 3);
+    assert_eq!(fs::read_to_string(&sub).unwrap(), SRT);
+    assert!(!new(&lib.root).exists());
+
+    let made = lib.root.join("c.mp4");
+    let detour = lib.root.join("..").join("media").join("detour.srt");
+    for (name, arguments) in [
+        ("muxdesk_scan", json!({"path": s(&lib.root)})),
+        ("muxdesk_scan", json!({"path": "a.mp4"})),
+        (
+            "muxdesk_check",
+            json!({"path": s(&video), "profile": "chrome_web"}),
+        ),
+        ("muxdesk_sync", shift(&video, &srt, &detour)),
+        ("muxdesk_clip", clip(&made)),
+    ] {
+        let result = ask(&root, name, &arguments);
+        assert_eq!(result["isError"], false, "{name} {arguments}: {result}");
+    }
+    assert!(made.is_file() && lib.root.join("detour.srt").is_file());
+
+    // Several folders, and one that does not exist: it allows nothing.
+    let scan = json!({"path": s(&outside)});
+    assert_eq!(
+        ask(&[root[0], &outside], "muxdesk_scan", &scan)["isError"],
+        false
+    );
+    let gone = lib.home.join("gone");
+    assert_eq!(ask(&[&gone], "muxdesk_scan", &scan)["isError"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_do_not_lead_out_of_the_allowed_roots() {
+    use std::os::unix::fs::symlink;
+    let lib = Library::new("links");
+    let video = lib.video("a.mp4");
+    let (inside, outside) = (lib.root.join("a.srt"), lib.home.join("b.srt"));
+    fs::write(&inside, SRT).unwrap();
+    fs::write(&outside, SRT).unwrap();
+    let to_file = lib.root.join("file.srt");
+    let to_folder = lib.root.join("folder");
+    let broken = lib.root.join("broken.srt");
+    let back = lib.home.join("back.srt");
+    symlink(&outside, &to_file).unwrap();
+    symlink(&lib.home, &to_folder).unwrap();
+    symlink(lib.home.join("missing.srt"), &broken).unwrap();
+    symlink(&inside, &back).unwrap();
+    for subtitle in [&to_file, &to_folder.join("b.srt"), &broken, &back] {
+        let mut server = lib.command();
+        server.env("MUXDESK_ALLOWED_ROOTS", &lib.root);
+        let shift =
+            json!({"video": s(&video), "subtitle": s(subtitle), "offset_ms": 1, "confirm": true});
+        let answers = lib.mcp_with(server, &lines(&[call(1, "muxdesk_sync", shift)]));
+        let error = answers[0]["result"]["structuredContent"]["error"].to_string();
+        assert!(
+            error.contains("'subtitle' is outside"),
+            "{subtitle:?}: {error}"
+        );
+    }
+    assert!(back.is_symlink());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), SRT);
+}
+
+#[test]
+fn both_spellings_of_the_vaapi_preset_work_everywhere() {
+    let lib = Library::new("preset");
+    let video = lib.video("a.mp4");
+    for name in ["vaapi-safe", "vaapi_safe"] {
+        let out = lib.root.join(format!("{name}-cli.mp4"));
+        let range = ["--start", "0", "--end", "1", "--no-hw", "--preset", name];
+        let clip = lib.json(&[&["clip", s(&video), "--out", s(&out)], &range[..]].concat());
+        assert_eq!(clip["preset"], "H264VaapiSafe");
+        let out = lib.root.join(format!("{name}-mcp.mp4"));
+        let clip = lib.tool(
+            "muxdesk_clip",
+            json!({"video": s(&video), "start": 0, "end": 1, "preset": name, "out": s(&out), "no_hw": true}),
+        );
+        assert_eq!(clip["preset"], "H264VaapiSafe");
+    }
 }

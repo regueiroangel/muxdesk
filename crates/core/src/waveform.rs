@@ -409,12 +409,7 @@ pub fn save_cached_waveform(video_path: &Path, data: &WaveformData) -> Result<Pa
     })?;
 
     let encoded = encode_waveform_cache(data);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(".{pid}.{nanos}.waveform.tmp"));
+    let tmp = dir.join(format!(".{}.waveform.tmp", crate::fsutil::unique_suffix()));
     fs::write(&tmp, &encoded).map_err(|e| {
         tr!(
             "no se pudo escribir la caché temporal: {e}",

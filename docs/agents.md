@@ -80,6 +80,8 @@ The inspection tools (`muxdesk_tools`, `muxdesk_profiles`, `muxdesk_scan`, `muxd
 - **Output stays small.** `muxdesk_scan` and `muxdesk_check` list up to 100 files unless you pass `limit`; the other lists (plans, apply outcomes, backup and undo items) cap at 200 entries, with the failures first, and add an `omitted` count.
 - **No dead ends.** `muxdesk_backups` with `action: "prune"` refuses to delete a `.bak` copy whose original video no longer exists, and never touches backups made by other programs.
 - **No key leaks.** `muxdesk_jellyfin` never sends the saved API key to a `url` different from the saved server, and `action: "refresh"` only works against the saved server.
+- **Confined roots on a server.** Set `MUXDESK_ALLOWED_ROOTS` to restrict where the MCP server may touch files: a colon-separated list of media roots on Linux and macOS, semicolon-separated on Windows (for example `MUXDESK_ALLOWED_ROOTS=/srv/media/tv:/srv/media/movies`). Every path a tool receives must stay inside one of them. Unset, the server works wherever it runs.
+- **Inspection never touches media.** The read-only tools and the `scan`, `check` and `plan` CLI commands never modify media files; they may refresh the local metadata cache in your cache directory, unless you pass `use_cache: false` over MCP or `--no-cache` on the CLI.
 
 ## CLI with `--json`, for agents without MCP
 

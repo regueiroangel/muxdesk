@@ -18,7 +18,8 @@ pub fn show_preview_modal(ui: &mut egui::Ui, state: &mut AppState) {
     if !state.show_preview {
         return;
     }
-    state.ensure_sync_data();
+    // Only the subtitle: the waveform means decoding the whole audio track.
+    state.ensure_sync_subtitle();
     upload_pending_frame(ui.ctx(), state);
 
     let ctx = ui.ctx().clone();
@@ -337,14 +338,14 @@ fn show_preview_contents(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
                 .size(t.typography.small)
                 .color(t.colors.subtle_foreground),
         );
-        draw_audio_selector(ui, state, 180.0);
+        draw_audio_selector(ui, state, "preview", 180.0);
         ui.add_space(4.0);
         ui.label(
             RichText::new(ts!("Subtítulo", "Subtitle"))
                 .size(t.typography.small)
                 .color(t.colors.subtle_foreground),
         );
-        draw_subtitle_selector(ui, state, 220.0);
+        draw_subtitle_selector(ui, state, "preview", 220.0);
     });
 
     ui.add_space(4.0);

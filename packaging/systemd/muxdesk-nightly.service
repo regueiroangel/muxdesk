@@ -8,9 +8,17 @@ Description=muxdesk: lossless cleanup of the TV library and Jellyfin refresh
 Documentation=https://github.com/regueiroangel/muxdesk/blob/main/docs/server.md
 Wants=network-online.target
 After=network-online.target
+# Skip the run until you have created the rule file.
+ConditionPathExists=/etc/muxdesk/rule.toml
 
 [Service]
 Type=oneshot
+# Change this to the user that owns your media files, so the new files
+# and their .bak copies keep that owner.
+User=media
+# Read the saved Jellyfin key from /etc/muxdesk/jellyfin.toml
+# instead of the root user's ~/.config/muxdesk/.
+Environment=MUXDESK_CONFIG_DIR=/etc/muxdesk
 ExecStart=/usr/local/bin/muxdesk apply /srv/media/tv --rule /etc/muxdesk/rule.toml --yes --jobs 1 --jellyfin
 Nice=10
 IOSchedulingClass=idle

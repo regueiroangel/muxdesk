@@ -7,10 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Maximum total bitrate budget for the Discord preset (~9.2 MiB target, safely under 10 MB).
 const DISCORD_TARGET_BYTES: f64 = 9.2 * 1024.0 * 1024.0;
+/// Room for the MP4 index, which grows with the duration and not with the bitrate: about
+/// 13 kbps at 60 fps.
+const DISCORD_CONTAINER_KBPS: u32 = 16;
+/// 4:2:0 video needs even dimensions.
+const EVEN_SIZE_FILTER: &str = "scale=trunc(iw/2)*2:trunc(ih/2)*2";
 const VAAPI_DEVICE: &str = "/dev/dri/renderD128";
 type ProgressCallback<'a> = &'a (dyn Fn(f32, &str) + Send + Sync);
 
@@ -65,12 +70,21 @@ pub struct ClipOutcome {
 }
 
 /// Compute `(video_kbps, audio_kbps)` for the Discord 10 MB preset.
+///
+/// Long clips give up audio first, down to 32 kbps, and then video quality, so that the
+/// result always fits.
 pub fn discord_bitrates(duration_ms: u64) -> (u32, u32) {
     let duration_secs = (duration_ms as f64 / 1000.0).max(0.5);
-    let target_total_kbps = ((DISCORD_TARGET_BYTES * 8.0) / duration_secs / 1000.0).floor();
-    let audio_kbps = if duration_ms > 180_000 { 64.0 } else { 96.0 };
-    let video_kbps = (target_total_kbps - audio_kbps).clamp(150.0, 8000.0);
-    (video_kbps.round() as u32, audio_kbps as u32)
+    let target_kbps = (DISCORD_TARGET_BYTES * 8.0 / duration_secs / 1000.0) as u32;
+    let total_kbps = target_kbps.saturating_sub(DISCORD_CONTAINER_KBPS).max(2);
+    let full_audio = if duration_ms > 180_000 { 64 } else { 96 };
+    let audio_kbps = if total_kbps >= full_audio + 150 {
+        full_audio
+    } else {
+        // Past about 14 minutes not even 32 + 40 kbps fit, so both keep shrinking.
+        (total_kbps / 4).clamp(32, full_audio).min(total_kbps / 2)
+    };
+    ((total_kbps - audio_kbps).min(8000), audio_kbps)
 }
 
 /// Build ffmpeg arguments for a clip. If `prefer_vaapi` is true (and the preset supports it)
@@ -119,10 +133,6 @@ pub fn build_clip_args(req: &ClipRequest, temp_output: &Path, prefer_vaapi: bool
             args.push("copy".to_string());
             args.push("-avoid_negative_ts".to_string());
             args.push("make_zero".to_string());
-            if is_mp4_output(temp_output) {
-                args.push("-movflags".to_string());
-                args.push("+faststart".to_string());
-            }
         }
         ClipPreset::Discord10Mb => {
             let (vkbps, akbps) = discord_bitrates(duration_ms);
@@ -133,7 +143,7 @@ pub fn build_clip_args(req: &ClipRequest, temp_output: &Path, prefer_vaapi: bool
                 "-map".to_string(),
                 format!("0:a:{audio}?"),
                 "-vf".to_string(),
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
+                EVEN_SIZE_FILTER.to_string(),
                 "-c:v".to_string(),
                 "libx264".to_string(),
                 "-preset".to_string(),
@@ -152,8 +162,6 @@ pub fn build_clip_args(req: &ClipRequest, temp_output: &Path, prefer_vaapi: bool
                 format!("{akbps}k"),
                 "-ac".to_string(),
                 "2".to_string(),
-                "-movflags".to_string(),
-                "+faststart".to_string(),
             ]);
         }
         ClipPreset::Shorts9x16 => {
@@ -183,8 +191,6 @@ pub fn build_clip_args(req: &ClipRequest, temp_output: &Path, prefer_vaapi: bool
                 "160k".to_string(),
                 "-ac".to_string(),
                 "2".to_string(),
-                "-movflags".to_string(),
-                "+faststart".to_string(),
             ]);
         }
         ClipPreset::H264VaapiSafe => {
@@ -196,7 +202,8 @@ pub fn build_clip_args(req: &ClipRequest, temp_output: &Path, prefer_vaapi: bool
             if prefer_vaapi {
                 args.extend([
                     "-vf".to_string(),
-                    "format=nv12,hwupload".to_string(),
+                    // Before the upload: odd sizes do not fit in an nv12 surface either.
+                    format!("{EVEN_SIZE_FILTER},format=nv12,hwupload"),
                     "-c:v".to_string(),
                     "h264_vaapi".to_string(),
                     "-qp".to_string(),
@@ -204,6 +211,8 @@ pub fn build_clip_args(req: &ClipRequest, temp_output: &Path, prefer_vaapi: bool
                 ]);
             } else {
                 args.extend([
+                    "-vf".to_string(),
+                    EVEN_SIZE_FILTER.to_string(),
                     "-c:v".to_string(),
                     "libx264".to_string(),
                     "-preset".to_string(),
@@ -225,10 +234,12 @@ pub fn build_clip_args(req: &ClipRequest, temp_output: &Path, prefer_vaapi: bool
                 "160k".to_string(),
                 "-ac".to_string(),
                 "2".to_string(),
-                "-movflags".to_string(),
-                "+faststart".to_string(),
             ]);
         }
+    }
+    if is_mp4_output(&req.output_path) {
+        args.push("-movflags".to_string());
+        args.push("+faststart".to_string());
     }
     args.push(temp_output.to_string_lossy().into_owned());
     args
@@ -731,12 +742,8 @@ fn build_clip_temp_path(output_path: &Path) -> PathBuf {
         .extension()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "mp4".to_string());
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    parent.join(format!(".{stem}.muxdesk.clip.tmp.{pid}.{nanos}.{ext}"))
+    let unique = crate::fsutil::unique_suffix();
+    parent.join(format!(".{stem}.muxdesk.clip.tmp.{unique}.{ext}"))
 }
 
 fn is_mp4_output(path: &Path) -> bool {
@@ -772,6 +779,7 @@ fn shell_preview(args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn discord_bitrate_fits_budget() {
@@ -784,6 +792,52 @@ mod tests {
                 "duration {duration_ms}ms estimated {estimated_bytes}"
             );
             assert!((150..=8000).contains(&v));
+        }
+    }
+
+    #[test]
+    fn long_discord_clips_stay_under_ten_megabytes() {
+        for secs in [181u64, 360, 400, 600, 800, 1800, 7200] {
+            let (video, audio) = discord_bitrates(secs * 1000);
+            let bytes = u64::from(video + audio) * 1000 / 8 * secs;
+            assert!(bytes < 10_000_000, "{secs} s takes {bytes} bytes");
+            assert!(video > 0 && audio > 0);
+            if secs <= 800 {
+                assert!(video >= 40 && audio >= 32, "{secs} s: {video}+{audio} kbps");
+            }
+        }
+    }
+
+    #[test]
+    fn faststart_is_only_for_mp4_and_encodes_have_even_sizes() {
+        for preset in [
+            ClipPreset::LosslessCopy,
+            ClipPreset::Discord10Mb,
+            ClipPreset::Shorts9x16,
+            ClipPreset::H264VaapiSafe,
+        ] {
+            for (ext, vaapi) in [("mkv", false), ("mp4", false), ("mkv", true), ("mp4", true)] {
+                let req = ClipRequest {
+                    source_path: PathBuf::from("/tmp/in.mkv"),
+                    output_path: PathBuf::from(format!("/tmp/out.{ext}")),
+                    start_ms: 0,
+                    end_ms: 2000,
+                    preset,
+                    audio_stream_index: None,
+                    subtitle_stream_index: None,
+                    use_hw_if_available: vaapi,
+                };
+                let temp = build_clip_temp_path(&req.output_path);
+                let args = build_clip_args(&req, &temp, vaapi).join(" ");
+                assert_eq!(
+                    args.contains("-movflags +faststart"),
+                    ext == "mp4",
+                    "{preset:?} {ext}: {args}"
+                );
+                if matches!(preset, ClipPreset::Discord10Mb | ClipPreset::H264VaapiSafe) {
+                    assert!(args.contains(EVEN_SIZE_FILTER), "{preset:?}: {args}");
+                }
+            }
         }
     }
 

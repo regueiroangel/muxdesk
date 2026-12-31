@@ -1,7 +1,6 @@
 //! What the commands do, shared by the terminal output, `--json` and the MCP
 //! server. Nothing here prints: under MCP, stdout belongs to the protocol.
 
-use muxdesk_core::model::is_supported_video_ext;
 use muxdesk_core::{
     AutoAlignProposal, BackupEntry, BatchRule, ClipOutcome, CompatCounts, CompatStatus,
     DirectPlayProfile, DirectPlayReport, FilePlan, JellyfinConfig, MediaFile, MetadataCache,
@@ -232,6 +231,18 @@ impl Batch {
     }
 }
 
+/// Point `cfg` at `url` and tell whether that is another server than the saved one.
+/// The saved key is an administrator's and only for the saved server, so it is dropped.
+pub fn use_server(cfg: &mut JellyfinConfig, url: String) -> bool {
+    let saved = cfg.normalized_base_url();
+    cfg.base_url = url;
+    let other = cfg.normalized_base_url() != saved;
+    if other {
+        cfg.api_key.clear();
+    }
+    other
+}
+
 /// What happened with the library refresh asked for after a batch.
 pub enum Refresh {
     NotRequested,
@@ -341,6 +352,8 @@ pub enum SyncTarget {
         subtitle: PathBuf,
         /// Defaults to replacing the subtitle itself.
         out: Option<PathBuf>,
+        /// Let `out` replace a file that is not the subtitle itself.
+        overwrite: bool,
     },
     /// Zero-based subtitle track inside the video.
     Internal(u32),
@@ -367,6 +380,41 @@ pub struct SyncReport {
     pub result: Option<SyncResult>,
 }
 
+/// The output is replaced without a backup, so a mixed-up path could cost a movie, a
+/// settings file or another subtitle.
+fn check_sync_output(subtitle: &Path, output: &Path, overwrite: bool) -> Result<(), String> {
+    const EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
+    let is_subtitle = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        });
+    if !is_subtitle {
+        return Err(tr!(
+            "la salida debe ser un subtítulo (.srt, .ass, .ssa o .vtt): {}",
+            "the output must be a subtitle (.srt, .ass, .ssa or .vtt): {}",
+            output.display()
+        ));
+    }
+    // Unlike `exists`, this also sees a link whose target is missing.
+    let taken = output.symlink_metadata().is_ok();
+    if taken && !overwrite && !is_same_file(subtitle, output) {
+        return Err(tr!(
+            "el archivo de salida ya existe: {} (usa --overwrite, o overwrite: true en MCP, para reemplazarlo)",
+            "the output file already exists: {} (use --overwrite, or overwrite: true in MCP, to replace it)",
+            output.display()
+        ));
+    }
+    Ok(())
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 pub fn sync(req: &SyncRequest) -> Result<SyncReport, String> {
     if !req.video.is_file() {
         return Err(tr!(
@@ -375,20 +423,13 @@ pub fn sync(req: &SyncRequest) -> Result<SyncReport, String> {
             req.video.display()
         ));
     }
-    if let SyncTarget::External { subtitle, out } = &req.target {
-        // The output is replaced without a backup, so a mixed-up path could cost a movie.
-        let output = out.as_ref().unwrap_or(subtitle);
-        let is_video = output
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(is_supported_video_ext);
-        if is_video {
-            return Err(tr!(
-                "la salida debe ser un subtítulo, no un vídeo: {}",
-                "the output must be a subtitle, not a video: {}",
-                output.display()
-            ));
-        }
+    if let SyncTarget::External {
+        subtitle,
+        out,
+        overwrite,
+    } = &req.target
+    {
+        check_sync_output(subtitle, out.as_deref().unwrap_or(subtitle), *overwrite)?;
     }
 
     let tools = ToolAvailability::detect_fast();
@@ -421,7 +462,7 @@ pub fn sync(req: &SyncRequest) -> Result<SyncReport, String> {
         None
     } else {
         Some(match &req.target {
-            SyncTarget::External { subtitle, out } => {
+            SyncTarget::External { subtitle, out, .. } => {
                 shift_subtitle_file(subtitle, out.as_ref().unwrap_or(subtitle), offset_ms)?
             }
             SyncTarget::Internal(index) => {

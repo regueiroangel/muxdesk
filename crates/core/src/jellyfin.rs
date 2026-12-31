@@ -2,7 +2,7 @@ use crate::{tr, ts};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Ipv6Addr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -10,6 +10,8 @@ use std::time::Duration;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CONFIG_FILE: &str = "jellyfin.toml";
 const CONFIG_DIR: &str = "muxdesk";
+/// Folder that holds `jellyfin.toml`, instead of the user configuration directory.
+const CONFIG_DIR_ENV: &str = "MUXDESK_CONFIG_DIR";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JellyfinConfig {
@@ -100,20 +102,16 @@ pub fn save_jellyfin_config(cfg: &JellyfinConfig) -> Result<(), String> {
 
 /// The file holds an administrator key, so only its owner may read it.
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(0o600);
-        if path.exists() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        }
-    }
-    options.open(path)?.write_all(text.as_bytes())
+    // A linked file (dotfiles, server setups) stays a link.
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    crate::fsutil::write_atomic(&target, text.as_bytes(), true)
 }
 
+/// `jellyfin.toml` in `MUXDESK_CONFIG_DIR` when set, else in the user configuration directory.
 pub fn jellyfin_config_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV).filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(dir).join(CONFIG_FILE));
+    }
     dirs::config_dir().map(|dir| dir.join(CONFIG_DIR).join(CONFIG_FILE))
 }
 
@@ -191,12 +189,15 @@ fn auth_header(api_key: &str) -> Option<String> {
 pub fn trigger_library_refresh(cfg: &JellyfinConfig) -> Result<String, String> {
     let base = validate_base_url(cfg)?;
     let (endpoint, is_item) = match cfg.library_id.as_deref().map(str::trim) {
-        Some(id) if !id.is_empty() => (
-            format!(
-                "/Items/{id}/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default"
-            ),
-            true,
-        ),
+        Some(id) if !id.is_empty() => {
+            validate_library_id(id)?;
+            (
+                format!(
+                    "/Items/{id}/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default"
+                ),
+                true,
+            )
+        }
         _ => ("/Library/Refresh".to_string(), false),
     };
     let (status, body) = http_request(&base, "POST", &endpoint, &cfg.api_key)?;
@@ -232,7 +233,59 @@ fn validate_base_url(cfg: &JellyfinConfig) -> Result<String, String> {
         )
         .to_string());
     }
+    // The URL goes verbatim into the request line and the Host header.
+    if base.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ts!(
+            "La URL de Jellyfin no puede contener espacios ni caracteres de control.",
+            "The Jellyfin URL cannot contain spaces or control characters."
+        )
+        .to_string());
+    }
+    let (_, rest) = base.split_once("://").unwrap_or_default();
+    let authority = rest.split('/').next().unwrap_or_default();
+    if rest.contains(['?', '#']) || !is_valid_authority(authority) {
+        return Err(ts!(
+            "La URL de Jellyfin no tiene un host válido (ejemplo: http://192.168.1.10:8096).",
+            "The Jellyfin URL has no valid host (example: http://192.168.1.10:8096)."
+        )
+        .to_string());
+    }
     Ok(base)
+}
+
+/// `[user@]host[:port]`, where the host is a name, an IPv4 address or `[IPv6]`.
+fn is_valid_authority(authority: &str) -> bool {
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let (host_ok, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((address, port)) = rest.split_once(']') else {
+            return false;
+        };
+        (address.parse::<Ipv6Addr>().is_ok(), port)
+    } else {
+        let (host, port) = host_port.split_at(host_port.find(':').unwrap_or(host_port.len()));
+        let valid = |c: char| c.is_alphanumeric() || matches!(c, '-' | '.' | '_');
+        (!host.is_empty() && host.chars().all(valid), port)
+    };
+    let port_ok = port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|p| p.parse::<u16>().is_ok_and(|p| p > 0));
+    host_ok && port_ok
+}
+
+/// Item ids are GUIDs; anything else could change the path of the request.
+fn validate_library_id(id: &str) -> Result<(), String> {
+    if id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Ok(());
+    }
+    Err(ts!(
+        "El ID de biblioteca de Jellyfin solo puede tener letras, números, '-' y '_'.",
+        "The Jellyfin library ID can only have letters, numbers, '-' and '_'."
+    )
+    .to_string())
 }
 
 fn error_suffix(body: &str) -> String {
@@ -613,6 +666,72 @@ mod tests {
 
         let empty = jellyfin_status(&JellyfinConfig::default());
         assert!(!empty.configured && !empty.has_api_key);
+    }
+
+    #[test]
+    fn base_urls_that_could_alter_the_request_are_rejected() {
+        let check = |url: &str| {
+            validate_base_url(&JellyfinConfig {
+                base_url: url.to_string(),
+                ..Default::default()
+            })
+        };
+        for url in [
+            "http://nas:8096\r\nX-Injected: 1",
+            "http://nas\n:8096",
+            "http://nas\0:8096",
+            "http://nas:8096/a b",
+            "http://na\ts:8096",
+            "http://",
+            "http:///path",
+            "http://:8096",
+            "http://nas:port",
+            "http://nas:99999",
+            "http://nas:80:80",
+            "http://[::1",
+            "http://[nas]:8096",
+            "http://nas?x=1",
+            "http://nas/#a",
+            "ftp://nas",
+        ] {
+            assert!(check(url).is_err(), "{url:?} must be rejected");
+        }
+        for url in [
+            "http://192.168.1.10:8096",
+            "http://nas_1.local",
+            "http://[::1]:8096",
+            "https://user:pass@jellyfin.example.com/jellyfin",
+        ] {
+            assert_eq!(check(url).as_deref(), Ok(url));
+        }
+        assert_eq!(check(" http://nas:8096/ ").unwrap(), "http://nas:8096");
+    }
+
+    #[test]
+    fn library_ids_that_could_alter_the_request_are_rejected() {
+        // Nothing listens here: a request would fail with a different error.
+        let refresh = |id: &str| {
+            trigger_library_refresh(&JellyfinConfig {
+                enabled: true,
+                base_url: "http://127.0.0.1:1".to_string(),
+                api_key: "token".to_string(),
+                library_id: Some(id.to_string()),
+            })
+            .unwrap_err()
+        };
+        for id in [
+            "a/b",
+            "../System",
+            "a?b=1",
+            "a b",
+            "a\r\nX: 1",
+            "a\0",
+            "ñ",
+            "a%2f",
+        ] {
+            assert!(refresh(id).contains("'_'"), "{id:?}: {}", refresh(id));
+        }
+        assert!(validate_library_id("f137a2dd-21bb_C1b99").is_ok());
     }
 
     #[cfg(unix)]

@@ -16,7 +16,14 @@ fi
 
 mkdir -p "$bin" "$apps" "$icons/scalable/apps" "$icons/512x512/apps"
 install -m 755 muxdesk muxdesk-gui "$bin/"
-sed "s|^Exec=muxdesk-gui|Exec=\"$bin/muxdesk-gui\"|" muxdesk.desktop > "$apps/muxdesk.desktop"
+# Rewrite the .desktop with the real binary path. Plain POSIX sh, no sed
+# quoting traps: any character in $bin (spaces, &, |, backslashes) lands intact.
+while IFS= read -r line; do
+    case "$line" in
+        Exec=muxdesk-gui*) printf 'Exec="%s/muxdesk-gui"\n' "$bin" ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done < muxdesk.desktop > "$apps/muxdesk.desktop"
 install -m 644 muxdesk.svg "$icons/scalable/apps/muxdesk.svg"
 install -m 644 muxdesk-512.png "$icons/512x512/apps/muxdesk.png"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" || true

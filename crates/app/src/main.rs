@@ -48,6 +48,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> LaunchArgs {
     parsed
 }
 
+fn window_title() -> &'static str {
+    ts!(
+        "muxdesk — Taller de medios sin pérdida",
+        "muxdesk — Lossless media workshop"
+    )
+}
+
 struct MuxdeskApp {
     state: AppState,
 }
@@ -61,68 +68,55 @@ impl MuxdeskApp {
     }
 
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
-        // Drag & drop folder or video file
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .collect()
-        });
-        if let Some(first) = dropped.into_iter().next() {
-            self.state.open_path(first);
+        let typing = ctx.text_edit_focused();
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        let command = |key| ctx.input(|i| i.modifiers.command && i.key_pressed(key));
+        let plain = |key| ctx.input(|i| !i.modifiers.command && i.key_pressed(key));
+
+        // Behind a dialog nothing reacts. The dialogs close themselves on
+        // Escape; only the preview is closed from here.
+        if self.state.has_modal_open() {
+            if self.state.show_preview {
+                if !typing && plain(egui::Key::I) {
+                    self.state.set_clip_in(self.state.preview_ms);
+                }
+                if !typing && plain(egui::Key::O) {
+                    self.state.set_clip_out(self.state.preview_ms);
+                }
+                if pressed(egui::Key::Escape) {
+                    self.state.toggle_preview();
+                }
+            }
+            return;
         }
 
-        // Keyboard shortcuts
-        let typing = ctx.egui_wants_keyboard_input();
-        let space_blocked = ui::shortcut_blocks_preview(ctx);
-        let open_folder = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
-        let focus_search = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F));
-        let refresh = ctx.input(|i| {
-            i.key_pressed(egui::Key::F5) || (i.modifiers.command && i.key_pressed(egui::Key::R))
-        });
-        let select_all = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A));
-        let toggle_sync =
-            ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::S));
-        let space = ctx
-            .input(|i| i.key_pressed(egui::Key::Space) && !i.modifiers.command && !space_blocked);
-        let key_i = ctx.input(|i| !i.modifiers.command && i.key_pressed(egui::Key::I));
-        let key_o = ctx.input(|i| !i.modifiers.command && i.key_pressed(egui::Key::O));
-        let arrow_up = ctx.input(|i| i.key_pressed(egui::Key::ArrowUp));
-        let arrow_down = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown));
-        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        // Drag & drop folder or video file
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        if let Some(path) = dropped {
+            self.state.open_path(path);
+        }
 
-        if open_folder {
+        if command(egui::Key::O) {
             self.state.start_folder_picker();
         }
-        if focus_search {
+        if command(egui::Key::F) {
             self.state.focus_search = true;
         }
-        if refresh && let Some(dir) = self.state.current_folder.clone() {
-            self.state.start_scan(dir);
+        if pressed(egui::Key::F5) || command(egui::Key::R) {
+            self.state.refresh_folder();
         }
-        if toggle_sync && !typing {
+        if !typing && ctx.input(|i| i.modifiers.shift) && command(egui::Key::S) {
             self.state.show_sync_panel = !self.state.show_sync_panel;
         }
-        if space && self.state.active_entry().is_some() {
-            self.state.toggle_preview();
-        }
-        if !typing && self.state.show_preview {
-            if key_i {
-                self.state.set_clip_in(self.state.preview_ms);
-            }
-            if key_o {
-                self.state.set_clip_out(self.state.preview_ms);
-            }
-        }
-        if !typing && !self.state.show_preview {
-            if arrow_up {
+        // Arrows belong to whatever control has the focus: a slider, a select…
+        if !ctx.egui_wants_keyboard_input() {
+            if pressed(egui::Key::ArrowUp) {
                 self.state.navigate_selection(-1);
-            } else if arrow_down {
+            } else if pressed(egui::Key::ArrowDown) {
                 self.state.navigate_selection(1);
             }
         }
-        if select_all && !typing {
+        if !typing && command(egui::Key::A) {
             self.state.ensure_filtered_cache();
             let visible = self.state.cached_filtered_indices.clone();
             for idx in visible {
@@ -130,16 +124,20 @@ impl MuxdeskApp {
                     .checked_paths
                     .insert(self.state.entries[idx].media.path.clone());
             }
-            self.state.plans_dirty = true;
+            self.state.mark_plans_dirty();
         }
-        if escape {
-            if self.state.show_preview {
-                self.state.toggle_preview();
-            } else if self.state.is_scanning {
+        if pressed(egui::Key::Escape) {
+            if self.state.is_scanning {
                 self.state.cancel_scan();
             } else if !self.state.search_query.is_empty() {
                 self.state.search_query.clear();
             }
+        }
+        if plain(egui::Key::Space)
+            && !ui::shortcut_blocks_preview(ctx)
+            && self.state.active_entry().is_some()
+        {
+            self.state.toggle_preview();
         }
     }
 
@@ -280,6 +278,7 @@ impl MuxdeskApp {
         ui::preview_modal::show_preview_modal(ui, &mut self.state);
         ui::clips::show_jellyfin_dialog(ui, &mut self.state);
         ui::topbar::show_backup_dialogs(&ctx, &mut self.state);
+        ui::batch::show_no_backup_dialog(&ctx, &mut self.state);
         let _ = c::toaster(
             &ctx,
             &t,
@@ -302,6 +301,9 @@ impl eframe::App for MuxdeskApp {
         let ctx = ui.ctx().clone();
         self.state.poll_events();
         self.handle_shortcuts_and_drops(&ctx);
+        if std::mem::take(&mut self.state.title_dirty) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title().into()));
+        }
 
         // Keep repaints ticking smoothly while background work is active
         if self.state.has_background_work() {
@@ -320,10 +322,7 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(ts!(
-                "muxdesk — Taller de medios sin pérdida",
-                "muxdesk — Lossless media workshop"
-            ))
+            .with_title(window_title())
             .with_app_id("muxdesk")
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!(
@@ -381,6 +380,182 @@ mod tests {
             parse(&["--", "--lang", "ignored"]),
             (None, Some("--lang".into()))
         );
+    }
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Dropped(PathBuf);
+
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Err("not read".into())
+        }
+    }
+
+    /// An app with one selected video, deleted from disk with the struct.
+    struct Fixture {
+        ctx: egui::Context,
+        app: MuxdeskApp,
+        dir: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Self {
+            let name = format!("muxdesk_dialog_{tag}_{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.mkv"), "x").unwrap();
+            let ctx = egui::Context::default();
+            ui::apply_studio_theme(&ctx);
+            let mut state = AppState::new(Some(dir.clone()));
+            for _ in 0..400 {
+                state.poll_events();
+                if !state.has_background_work() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(state.active_entry().is_some());
+            let app = MuxdeskApp { state };
+            Self { ctx, app, dir }
+        }
+
+        fn frame(&mut self, input: egui::RawInput) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1380.0, 840.0),
+                )),
+                ..input
+            };
+            let Self { ctx, app, .. } = self;
+            let mut output = ctx.run_ui(input, |ui| {
+                app.handle_shortcuts_and_drops(&ui.ctx().clone());
+                app.render_app_ui(ui);
+            });
+            output.textures_delta.clear();
+        }
+
+        fn press(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+            self.frame(egui::RawInput {
+                events: vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
+                ..Default::default()
+            });
+        }
+
+        fn drop_file(&mut self) {
+            let file = self.dir.join("a.mkv");
+            self.frame(egui::RawInput {
+                dropped_files: vec![Arc::new(Dropped(file))],
+                ..Default::default()
+            });
+        }
+    }
+
+    #[test]
+    fn nothing_behind_a_dialog_reacts_to_keys_or_drops() {
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers::COMMAND;
+        type Open = fn(&mut AppState);
+        let dialogs: [Open; 3] = [
+            |s| s.toggle_preview(),
+            |s| s.open_jellyfin_dialog(),
+            |s| {
+                s.pending_apply_without_backup = Some(state::PendingNoBackupApply {
+                    folder: s.current_folder.clone().unwrap(),
+                    file_count: 1,
+                });
+            },
+        ];
+        for (i, open) in dialogs.into_iter().enumerate() {
+            let mut f = Fixture::new(&format!("behind_{i}"));
+            f.app.state.search_query = "a".into();
+            open(&mut f.app.state);
+            for (key, modifiers) in [
+                (egui::Key::F5, none),
+                (egui::Key::R, ctrl),
+                (egui::Key::A, ctrl),
+                (egui::Key::F, ctrl),
+                (egui::Key::S, ctrl | egui::Modifiers::SHIFT),
+            ] {
+                f.press(key, modifiers);
+            }
+            f.drop_file();
+            let state = &f.app.state;
+            assert!(!state.is_scanning && state.checked_paths.is_empty());
+            assert!(!state.show_sync_panel && !state.focus_search);
+            assert!(state.has_modal_open(), "dialog {i} is still open");
+
+            // Escape closes the dialog, not the search behind it.
+            f.press(egui::Key::Escape, none);
+            assert!(!f.app.state.has_modal_open(), "dialog {i} closed");
+            assert_eq!(f.app.state.search_query, "a");
+            f.press(egui::Key::Escape, none);
+            assert!(f.app.state.search_query.is_empty());
+            f.drop_file();
+            assert!(f.app.state.is_scanning);
+        }
+    }
+
+    #[test]
+    fn clip_marks_work_whatever_the_preview_focuses() {
+        let mut f = Fixture::new("marks");
+        f.app.state.toggle_preview();
+        for _ in 0..3 {
+            f.frame(egui::RawInput::default());
+        }
+        assert!(
+            f.ctx.egui_wants_keyboard_input(),
+            "the dialog took the focus"
+        );
+        f.app.state.preview_ms = 700;
+        f.press(egui::Key::I, egui::Modifiers::NONE);
+        assert_eq!(f.app.state.clip_in_ms, Some(700));
+        f.app.state.preview_ms = 900;
+        f.press(egui::Key::O, egui::Modifiers::NONE);
+        assert_eq!(f.app.state.clip_out_ms, Some(900));
+    }
+
+    #[test]
+    fn opening_the_preview_does_not_read_the_waveform() {
+        let mut f = Fixture::new("preview");
+        f.app.state.toggle_preview();
+        for _ in 0..3 {
+            f.frame(egui::RawInput::default());
+        }
+        let state = &f.app.state;
+        assert!(state.show_preview && state.sync_file_path.is_some());
+        assert!(state.waveform_loading_key.is_none() && state.waveform_failed_key.is_none());
+
+        // The sync panel is what asks for it.
+        f.app.state.toggle_preview();
+        f.app.state.show_sync_panel = true;
+        f.frame(egui::RawInput::default());
+        assert!(f.app.state.waveform_loading_key.is_some());
     }
 }
 
@@ -920,7 +1095,7 @@ mod headless_screenshots {
         state.plans_dirty = true;
         state.remux_outcomes.clear();
         state.expanded_log_idx = None;
-        state.pending_apply_without_backup = false;
+        state.pending_apply_without_backup = None;
         state.pending_restore_folder_backups = false;
         state.pending_prune_folder_backups = false;
         state.search_query.clear();
@@ -1074,6 +1249,21 @@ mod headless_screenshots {
             .collect();
         app.state.folder_restore_backups = backups.clone();
         app.state.folder_all_backups = backups;
+        // Applying without a backup, asked from a tab other than the batch one.
+        reset_scenario(&mut app.state);
+        app.state.right_tab = RightTab::Inspector;
+        app.state.pending_apply_without_backup = Some(state::PendingNoBackupApply {
+            folder: PathBuf::from("/media/Series"),
+            file_count: 2,
+        });
+        render_frame_to_png(
+            &ctx,
+            &mut app,
+            &mut textures,
+            width,
+            height,
+            &shots_dir.join(format!("no-backup-{suffix}.png")),
+        );
         for (name, restore) in [("backups-restore", true), ("backups-clean", false)] {
             reset_scenario(&mut app.state);
             app.state.pending_restore_folder_backups = restore;
@@ -1098,7 +1288,7 @@ mod headless_screenshots {
         app.state.preview_ms = 1200;
         app.state.request_preview_now();
         app.state.ensure_preview_frame();
-        app.state.ensure_sync_data();
+        app.state.ensure_sync_subtitle();
         wait_for(
             || {
                 app.state.poll_events();
@@ -1125,7 +1315,8 @@ mod headless_screenshots {
         app.state.select_active_path(names.episode1.clone());
         app.state.right_tab = RightTab::Inspector;
         app.state.show_sync_panel = true;
-        app.state.ensure_sync_data();
+        app.state.ensure_sync_subtitle();
+        app.state.ensure_sync_waveform();
         wait_for(
             || {
                 app.state.poll_events();

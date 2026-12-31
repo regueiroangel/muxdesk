@@ -1,12 +1,35 @@
-Adds a built-in MCP server for AI agents, `--json` across every CLI command, single-file operations, `.bak` backup management, systemd server units, and desktop GUI parity.
+Fixes for servers, agents and the desktop app: a hardened command line, safer outputs, and subtitle sync that now survives any encoding.
 
 ## Downloads
 
-- **Windows:** `muxdesk-0.1.1-windows-x86_64.zip`. Unzip and open `muxdesk-gui.exe`. It is not signed, so SmartScreen may ask first.
-- **Linux desktop:** `muxdesk-0.1.1-linux-x86_64.tar.gz`. Unpack and run `./install.sh`.
-- **Server or NAS:** `muxdesk-cli-0.1.1-linux-x86_64.tar.gz`, or `aarch64` for ARM64. One static file; guides in `server.md` and `agents.md`.
+- **Windows:** `muxdesk-0.1.2-windows-x86_64.zip`. Unzip and open `muxdesk-gui.exe`. It is not signed, so SmartScreen may ask first.
+- **Linux desktop:** `muxdesk-0.1.2-linux-x86_64.tar.gz`. Unpack and run `./install.sh`.
+- **Server or NAS:** `muxdesk-cli-0.1.2-linux-x86_64.tar.gz`, or `aarch64` for ARM64. One static file; guides in `server.md` and `agents.md`.
 
 Install `ffmpeg` to apply changes, preview and export clips.
+
+## New in 0.1.2
+
+### Servers and agents
+
+- The systemd unit now runs as the user that owns the media and reads the Jellyfin key from `/etc/muxdesk` with `MUXDESK_CONFIG_DIR`, instead of root's home; the Windows app gets the same config-folder lookup fixed.
+- The command line hardens the Jellyfin URL, key and header handling, so the saved key is never sent anywhere but the saved server.
+- `sync --out` refuses to overwrite a different existing file unless `--overwrite` (`overwrite: true` in MCP) is passed, and only accepts subtitle extensions.
+- The MCP server negotiates `protocolVersion`, validates every JSON-RPC message and caps line size, and `MUXDESK_ALLOWED_ROOTS` confines remote agents to the media roots you list.
+
+### Core
+
+- Subtitle sync preserves accents and cue settings in Windows-1252/Latin-1 and UTF-16 files, not only UTF-8.
+- Subtitle matching finds the right file in flat folders that hold several shows.
+- MP4 fixes: the right default audio track and cover-art parsing.
+- Discord long clips respect the 10 MB bitrate budget, and VAAPI exports work with odd dimensions.
+- Remux accepts files that are not UTF-8.
+
+### Desktop app
+
+- One job runs at a time, event IDs no longer repeat, and cancelling a scan keeps what it already found.
+- Keyboard shortcuts respect open dialogs, and Jellyfin settings use a draft so closing without Save discards edits.
+- The preview is faster: it no longer extracts the waveform first.
 
 ## What it does
 
@@ -24,7 +47,7 @@ Install `ffmpeg` to apply changes, preview and export clips.
 - `muxdesk backups` lists the `.bak` copies and prunes them safely.
 - `muxdesk check` takes `--only` to filter by verdict, `--summary` to keep the output short, and `--fail-on-transcode` to use it from a script.
 - `muxdesk jellyfin status` shows the saved configuration without ever printing the key.
-- `packaging/systemd/` has a service and a timer for a nightly cleanup. The archives include them.
+- `packaging/systemd/` has a service and a timer for a nightly cleanup. The archives include them in `systemd/`.
 
 ## Known limits
 

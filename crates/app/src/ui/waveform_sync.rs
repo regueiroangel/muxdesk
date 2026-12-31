@@ -3,7 +3,6 @@ use crate::ui::muted_note;
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, StrokeKind};
 use muxdesk_core::format_duration;
 use muxdesk_core::{tr, ts};
-use std::sync::atomic::Ordering;
 use tokito_ui::Tokens;
 use tokito_ui::components::{
     ActionSize, ActionVariant, BannerActions, BannerKind, Button, Control, FieldSize, InputOptions,
@@ -21,7 +20,9 @@ fn set_offset(state: &mut AppState, value: i64) {
     state.sync_auto_proposal = None;
 }
 
-pub fn draw_audio_selector(ui: &mut egui::Ui, state: &mut AppState, width: f32) {
+/// `id_prefix` keeps the widget ids apart when the sync panel and the preview
+/// show this selector at the same time.
+pub fn draw_audio_selector(ui: &mut egui::Ui, state: &mut AppState, id_prefix: &str, width: f32) {
     let t = tokito_ui::theme::tokens(ui.ctx());
     let labels: Vec<String> = match state.active_entry() {
         Some(entry) => entry
@@ -51,7 +52,7 @@ pub fn draw_audio_selector(ui: &mut egui::Ui, state: &mut AppState, width: f32) 
     }
     let current_idx = (state.sync_audio_stream_index as usize).min(labels.len().saturating_sub(1));
     let mut chosen = Some(current_idx);
-    let resp = Select::new("muxdesk_audio_stream_combo", &mut chosen)
+    let resp = Select::new((id_prefix, "audio_stream_combo"), &mut chosen)
         .label("Audio")
         .size(PickerSize::Sm)
         .width(width)
@@ -68,7 +69,13 @@ pub fn draw_audio_selector(ui: &mut egui::Ui, state: &mut AppState, width: f32) 
     }
 }
 
-pub fn draw_subtitle_selector(ui: &mut egui::Ui, state: &mut AppState, width: f32) {
+/// `id_prefix` works as in [`draw_audio_selector`].
+pub fn draw_subtitle_selector(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    id_prefix: &str,
+    width: f32,
+) {
     let t = tokito_ui::theme::tokens(ui.ctx());
     let mut labels: Vec<String> = Vec::new();
     let mut targets: Vec<SubtitleTarget> = Vec::new();
@@ -117,7 +124,7 @@ pub fn draw_subtitle_selector(ui: &mut egui::Ui, state: &mut AppState, width: f3
         return;
     }
     let mut selected = state.sync_target.clone();
-    let resp = Select::new("muxdesk_subtitle_target_combo", &mut selected)
+    let resp = Select::new((id_prefix, "subtitle_target_combo"), &mut selected)
         .label(ts!("Subtítulo", "Subtitle"))
         .placeholder(ts!("Selecciona subtítulo…", "Choose a subtitle…"))
         .size(PickerSize::Sm)
@@ -136,7 +143,8 @@ pub fn draw_subtitle_selector(ui: &mut egui::Ui, state: &mut AppState, width: f3
 }
 
 pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
-    state.ensure_sync_data();
+    state.ensure_sync_subtitle();
+    state.ensure_sync_waveform();
     let t = tokito_ui::theme::tokens(ui.ctx());
 
     let Some(file_name) = state.active_entry().map(|e| e.media.file_name.clone()) else {
@@ -218,17 +226,17 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
                 .size(t.typography.small)
                 .color(t.colors.subtle_foreground),
         );
-        draw_audio_selector(ui, state, 230.0);
+        draw_audio_selector(ui, state, "sync", 230.0);
         ui.add_space(6.0);
         ui.label(
             RichText::new(ts!("Subtítulo", "Subtitle"))
                 .size(t.typography.small)
                 .color(t.colors.subtle_foreground),
         );
-        draw_subtitle_selector(ui, state, 290.0);
+        draw_subtitle_selector(ui, state, "sync", 290.0);
     });
 
-    if let Some(key) = state.waveform_loading_key.clone() {
+    if state.waveform_loading_key.is_some() {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let pct = (state.waveform_progress * 100.0).round();
@@ -252,19 +260,7 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
                 .show(ui, &t)
                 .clicked()
             {
-                if let Some(cancel) = &state.waveform_cancel {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                state.waveform_loading_key = None;
-                state.waveform_cancel = None;
-                state.waveform_error = Some(
-                    ts!(
-                        "Cálculo de forma de onda cancelado.",
-                        "Waveform computation cancelled."
-                    )
-                    .to_string(),
-                );
-                state.waveform_failed_key = Some(key);
+                state.cancel_waveform_load();
             }
         });
     }
@@ -430,11 +426,24 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
             state.start_auto_align();
         }
 
-        let can_apply = !state.sync_apply_running
-            && !state.sync_auto_running
-            && state.sync_doc.is_some()
-            && state.sync_target.is_some()
-            && state.sync_offset_ms != 0;
+        let apply_blocked = if let Some(reason) = state.mutation_blocked_reason() {
+            Some(reason)
+        } else if state.sync_auto_running {
+            Some(ts!(
+                "Espera a que termine la alineación automática.",
+                "Wait for the automatic alignment to finish."
+            ))
+        } else if state.sync_doc.is_none()
+            || state.sync_target.is_none()
+            || state.sync_offset_ms == 0
+        {
+            Some(ts!(
+                "Ajusta un desplazamiento distinto de 0 y espera a que cargue el subtítulo",
+                "Set an offset other than 0 and wait for the subtitle to load"
+            ))
+        } else {
+            None
+        };
         let save_label = tr!(
             "Guardar desplazamiento de {:+} ms",
             "Save {:+} ms offset",
@@ -450,16 +459,10 @@ pub fn show_sync_panel(ui: &mut egui::Ui, state: &mut AppState) {
             let save_btn = Button::new(&save_label)
                 .size(ActionSize::Sm)
                 .leading_icon(ph::CHECK)
-                .disabled(!can_apply)
+                .disabled(apply_blocked.is_some())
                 .show(ui, &t);
-            if !can_apply {
-                let _ = save_btn.tooltip(
-                    &t,
-                    ts!(
-                        "Ajusta un desplazamiento distinto de 0 y espera a que cargue el subtítulo",
-                        "Set an offset other than 0 and wait for the subtitle to load"
-                    ),
-                );
+            if let Some(reason) = apply_blocked {
+                let _ = save_btn.tooltip(&t, reason);
             } else if save_btn.clicked() {
                 state.start_apply_sync_offset();
             }

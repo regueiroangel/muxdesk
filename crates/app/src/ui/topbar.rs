@@ -132,34 +132,43 @@ pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
                             {
                                 action = Some(MenuAction::SaveRule);
                             }
+                            let blocked = state.mutation_blocked_reason();
                             let restorable = state.folder_restore_backups.len();
                             let backups = &state.folder_all_backups;
                             if restorable > 0 || !backups.is_empty() {
                                 m.separator();
                             }
+                            let hint = |item: egui::Response| match blocked {
+                                Some(reason) => item.tooltip(&t, reason),
+                                None => item,
+                            };
                             if restorable > 0
-                                && m.item(
-                                    MenuItem::new(&tr!(
-                                        "Restaurar copias (.bak) ({restorable})",
-                                        "Restore backups (.bak) ({restorable})"
-                                    ))
-                                    .icon(ph::ARROW_COUNTER_CLOCKWISE)
-                                    .disabled(state.backups_blocked()),
+                                && hint(
+                                    m.item(
+                                        MenuItem::new(&tr!(
+                                            "Restaurar copias (.bak) ({restorable})",
+                                            "Restore backups (.bak) ({restorable})"
+                                        ))
+                                        .icon(ph::ARROW_COUNTER_CLOCKWISE)
+                                        .disabled(blocked.is_some()),
+                                    ),
                                 )
                                 .clicked()
                             {
                                 action = Some(MenuAction::RestoreBackups);
                             }
                             if !backups.is_empty()
-                                && m.item(
-                                    MenuItem::new(&tr!(
-                                        "Eliminar copias (.bak) ({} · {})",
-                                        "Clean backups (.bak) ({} · {})",
-                                        backups.len(),
-                                        total_size(backups)
-                                    ))
-                                    .icon(ph::TRASH)
-                                    .disabled(state.backups_blocked()),
+                                && hint(
+                                    m.item(
+                                        MenuItem::new(&tr!(
+                                            "Eliminar copias (.bak) ({} · {})",
+                                            "Clean backups (.bak) ({} · {})",
+                                            backups.len(),
+                                            total_size(backups)
+                                        ))
+                                        .icon(ph::TRASH)
+                                        .disabled(blocked.is_some()),
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -188,21 +197,19 @@ pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
                         });
                     if let Some(Some(action)) = out.inner {
                         match action {
-                            MenuAction::Refresh => {
-                                if let Some(dir) = state.current_folder.clone() {
-                                    state.start_scan(dir);
-                                }
-                            }
+                            MenuAction::Refresh => state.refresh_folder(),
                             MenuAction::AddProfile => state.start_load_profile_dialog(),
                             MenuAction::LoadRule => state.start_load_rule_dialog(),
                             MenuAction::SaveRule => state.save_rule_dialog(),
                             MenuAction::RestoreBackups => {
-                                state.pending_restore_folder_backups = !state.backups_blocked();
+                                state.pending_restore_folder_backups =
+                                    state.mutation_blocked_reason().is_none();
                             }
                             MenuAction::CleanBackups => {
-                                state.pending_prune_folder_backups = !state.backups_blocked();
+                                state.pending_prune_folder_backups =
+                                    state.mutation_blocked_reason().is_none();
                             }
-                            MenuAction::Jellyfin => state.show_jellyfin_dialog = true,
+                            MenuAction::Jellyfin => state.open_jellyfin_dialog(),
                             MenuAction::Language(lang) => state.set_language(lang),
                         }
                     }

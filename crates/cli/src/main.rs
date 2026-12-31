@@ -40,6 +40,7 @@ enum ClipPresetArg {
     Lossless,
     Discord10mb,
     Shorts,
+    #[value(alias = "vaapi_safe")]
     VaapiSafe,
 }
 
@@ -174,7 +175,8 @@ enum JellyfinAction {
     },
     /// Check the connection and the credentials against a Jellyfin server
     Test {
-        /// Jellyfin base URL (defaults to the saved settings)
+        /// Jellyfin base URL (defaults to the saved settings). The saved API key is
+        /// never sent to another server: pass --key for that one
         #[arg(long)]
         url: Option<String>,
         /// Jellyfin API key (defaults to the saved settings)
@@ -183,8 +185,11 @@ enum JellyfinAction {
     },
     /// Trigger a refresh of the library or of a single item
     Refresh {
+        /// Jellyfin base URL (defaults to the saved settings). The saved API key is
+        /// never sent to another server: pass --key for that one
         #[arg(long)]
         url: Option<String>,
+        /// Jellyfin API key (defaults to the saved settings)
         #[arg(long)]
         key: Option<String>,
         /// Library or item ID to refresh (defaults to the whole library)
@@ -309,9 +314,12 @@ struct SyncArgs {
     /// Manual offset in milliseconds (for example +250 or -500)
     #[arg(long, allow_hyphen_values = true)]
     offset_ms: Option<i64>,
-    /// Output path (defaults to safely replacing the input subtitle)
+    /// Output .srt/.ass/.ssa/.vtt (defaults to safely replacing the input subtitle)
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Let --out replace a file that already exists
+    #[arg(long)]
+    overwrite: bool,
     /// Zero-based audio stream used for automatic alignment
     #[arg(long, default_value_t = 0)]
     audio_stream: u32,
@@ -324,7 +332,8 @@ struct SyncArgs {
     /// Widest offset to search for, in ms
     #[arg(long, default_value_t = 15000)]
     max_search_ms: i64,
-    /// Zero-based internal subtitle to shift inside the video, losslessly
+    /// Zero-based internal subtitle to shift inside the video, losslessly. It takes
+    /// neither an external subtitle nor --out
     #[arg(long)]
     internal_sub: Option<u32>,
 }
@@ -377,6 +386,9 @@ enum Commands {
     /// List the built-in device profiles
     Profiles,
     /// Serve muxdesk to AI agents over stdio with the Model Context Protocol
+    ///
+    /// Set MUXDESK_ALLOWED_ROOTS to one or more folders, separated like in PATH, to
+    /// refuse every path outside them.
     Mcp,
 }
 
@@ -582,15 +594,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     return Ok(());
                 }
                 JellyfinAction::Login { url } => {
-                    if std::io::stdin().is_terminal() {
-                        eprint!("API key: ");
-                    }
-                    let mut key = String::new();
-                    std::io::stdin()
-                        .read_line(&mut key)
-                        .map_err(|e| e.to_string())?;
                     cfg.base_url = url;
-                    cfg.api_key = key.trim().to_string();
+                    cfg.api_key = read_api_key()?;
+                    cfg.enabled = true;
                     if cfg.api_key.is_empty() {
                         return Err(ts!("falta la API key", "the API key is missing").to_string());
                     }
@@ -853,6 +859,62 @@ fn run_check(args: CheckArgs, json: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Read the key from stdin, without showing it when somebody types it.
+fn read_api_key() -> Result<String, String> {
+    let _hidden = std::io::stdin().is_terminal().then(|| {
+        let hidden = HiddenInput::start();
+        eprint!("API key: ");
+        hidden
+    });
+    let mut key = String::new();
+    std::io::stdin()
+        .read_line(&mut key)
+        .map_err(|e| e.to_string())?;
+    Ok(key.trim().to_string())
+}
+
+/// Turns the terminal echo off until dropped. Without `stty`, typing stays visible.
+struct HiddenInput {
+    active: bool,
+}
+
+impl HiddenInput {
+    fn start() -> Self {
+        Self {
+            active: stty("-echo"),
+        }
+    }
+}
+
+impl Drop for HiddenInput {
+    fn drop(&mut self) {
+        if self.active {
+            stty("echo");
+            // The Enter that ended the key was not shown either.
+            let _ = writeln!(std::io::stderr());
+        }
+    }
+}
+
+/// Change a setting of the terminal on stdin and tell whether it worked.
+#[cfg(unix)]
+fn stty(setting: &str) -> bool {
+    use std::process::{Command, Stdio};
+    Command::new("stty")
+        .arg(setting)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(unix))]
+fn stty(_setting: &str) -> bool {
+    false
+}
+
+/// The saved connection with what the command line changes. The saved key goes only to
+/// the saved server; another one needs its own.
 fn with_overrides(
     mut cfg: JellyfinConfig,
     url: Option<String>,
@@ -860,7 +922,7 @@ fn with_overrides(
     library: Option<String>,
 ) -> JellyfinConfig {
     if let Some(url) = url {
-        cfg.base_url = url;
+        ops::use_server(&mut cfg, url);
     }
     if let Some(key) = key {
         cfg.api_key = key;
@@ -1182,10 +1244,25 @@ fn run_backups(args: BackupsArgs, json: bool) -> Result<(), String> {
 
 fn run_sync(args: SyncArgs, json: bool) -> Result<(), String> {
     let target = match (args.internal_sub, args.subtitle) {
-        (Some(index), _) => SyncTarget::Internal(index),
+        (Some(_), Some(_)) => {
+            return Err(ts!(
+                "indica un subtítulo externo o --internal-sub, no los dos",
+                "give an external subtitle or --internal-sub, not both"
+            )
+            .to_string());
+        }
+        (Some(_), None) if args.out.is_some() => {
+            return Err(ts!(
+                "--out solo sirve con un subtítulo externo; el interno se desplaza dentro del vídeo, que conserva una copia .bak",
+                "--out only works with an external subtitle; an internal one is shifted inside the video, which keeps a .bak copy"
+            )
+            .to_string());
+        }
+        (Some(index), None) => SyncTarget::Internal(index),
         (None, Some(subtitle)) => SyncTarget::External {
             subtitle,
             out: args.out,
+            overwrite: args.overwrite,
         },
         (None, None) => {
             return Err(ts!(

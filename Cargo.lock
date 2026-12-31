@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "muxdesk-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "eframe",
  "egui_extras",
@@ -1429,7 +1429,7 @@ dependencies = [
 
 [[package]]
 name = "muxdesk-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "muxdesk-core",
@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "muxdesk-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dirs",
  "fs2",

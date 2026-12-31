@@ -319,6 +319,8 @@ pub fn show_clips_tab(ui: &mut egui::Ui, state: &mut AppState) {
             } else {
                 let reason = if !ffmpeg_ok {
                     Some(ts!("ffmpeg no está instalado; necesario para exportar clips.", "ffmpeg is not installed; it is needed to export clips."))
+                } else if let Some(reason) = state.mutation_blocked_reason() {
+                    Some(reason)
                 } else if !range_ok {
                     Some(ts!("El rango de inicio y fin no es válido.", "The start and end range is not valid."))
                 } else if !output_ok {
@@ -460,7 +462,7 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
             if tokito_ui::components::checkbox(
                 ui,
                 &t,
-                &mut state.jellyfin.enabled,
+                &mut state.jellyfin_draft.enabled,
                 ts!("Activar al terminar lote", "Run after each batch"),
                 Some(ts!(
                     "Tras un lote correcto envía el refresco de la biblioteca.",
@@ -478,7 +480,7 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
                 &t,
                 "jellyfin_url",
                 "URL",
-                &mut state.jellyfin.base_url,
+                &mut state.jellyfin_draft.base_url,
                 "http://192.168.1.10:8096",
                 w,
             );
@@ -493,7 +495,7 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
                     ui,
                     &t,
                     "jellyfin_api_key_visible",
-                    &mut state.jellyfin.api_key,
+                    &mut state.jellyfin_draft.api_key,
                     ts!("API key de Jellyfin", "Jellyfin API key"),
                     w,
                 );
@@ -502,7 +504,7 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
                     ui,
                     &t,
                     "jellyfin_api_key",
-                    &mut state.jellyfin.api_key,
+                    &mut state.jellyfin_draft.api_key,
                     ts!("API key de Jellyfin", "Jellyfin API key"),
                     w,
                 );
@@ -520,7 +522,7 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
                 &t,
                 "jellyfin_library",
                 ts!("Library ID (opcional)", "Library ID (optional)"),
-                &mut state.jellyfin_library_id_text,
+                &mut state.jellyfin_draft_library_id,
                 ts!(
                     "Vacío = refrescar toda la biblioteca",
                     "Empty = refresh the whole library"
@@ -584,7 +586,7 @@ pub fn show_jellyfin_dialog(ui: &mut egui::Ui, state: &mut AppState) {
         });
     state.show_jellyfin_dialog = open;
     if save_clicked {
-        state.save_jellyfin_from_ui();
+        state.save_jellyfin_draft();
     }
     if test_clicked {
         state.start_jellyfin_test();

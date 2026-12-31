@@ -112,6 +112,7 @@ fn parse_moov<R: Read + Seek>(
 ) -> Result<(), String> {
     let mut pos = start;
     let mut track_index = 0u32;
+    let mut alternate_groups = Vec::new();
     let mut boxes = 0u32;
     while pos.saturating_add(8) <= end && boxes < 4096 {
         boxes += 1;
@@ -129,7 +130,7 @@ fn parse_moov<R: Read + Seek>(
                 *duration_ms = parse_mvhd(reader, payload_start, box_end)?;
             }
             b"trak" => {
-                parse_trak(
+                alternate_groups.push(parse_trak(
                     reader,
                     payload_start,
                     box_end,
@@ -137,7 +138,7 @@ fn parse_moov<R: Read + Seek>(
                     video_tracks,
                     audio_tracks,
                     subtitle_tracks,
-                )?;
+                )?);
                 track_index += 1;
             }
             b"udta" => parse_udta(reader, payload_start, box_end, title)?,
@@ -150,7 +151,37 @@ fn parse_moov<R: Read + Seek>(
         }
         pos = box_end;
     }
+    let audio = audio_tracks.iter_mut();
+    mark_defaults(
+        audio.map(|t| (t.track_index, &mut t.flags)),
+        &alternate_groups,
+    );
+    let subtitles = subtitle_tracks.iter_mut();
+    mark_defaults(
+        subtitles.map(|t| (t.track_index, &mut t.flags)),
+        &alternate_groups,
+    );
     Ok(())
+}
+
+/// MP4 has no default mark, only enabled tracks. When some tracks of a kind are disabled,
+/// the enabled ones were chosen on purpose and stay as default. When all are enabled, which
+/// is what most muxers write, only the first of each alternate group is: a player takes one
+/// track per group, and ffmpeg gives each default track its own group when there are several.
+fn mark_defaults<'a>(
+    tracks: impl Iterator<Item = (u32, &'a mut TrackFlags)>,
+    alternate_groups: &[u16],
+) {
+    let tracks: Vec<_> = tracks.collect();
+    if tracks.iter().any(|(_, flags)| !flags.enabled) {
+        return;
+    }
+    let mut seen = Vec::new();
+    for (track_index, flags) in tracks {
+        let group = alternate_groups.get(track_index as usize).copied();
+        flags.default = !seen.contains(&group);
+        seen.push(group);
+    }
 }
 
 fn parse_udta<R: Read + Seek>(
@@ -332,6 +363,7 @@ fn parse_mvhd<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Result<Op
 struct TrakInfo {
     track_id: u32,
     enabled: bool,
+    alternate_group: u16,
     forced: bool,
     handler: [u8; 4],
     handler_name: Option<String>,
@@ -347,6 +379,7 @@ struct TrakInfo {
     sample_rate: Option<u32>,
 }
 
+/// Adds the track to the list of its kind and returns its alternate group.
 fn parse_trak<R: Read + Seek>(
     reader: &mut R,
     start: u64,
@@ -355,7 +388,7 @@ fn parse_trak<R: Read + Seek>(
     video_tracks: &mut Vec<VideoTrack>,
     audio_tracks: &mut Vec<AudioTrack>,
     subtitle_tracks: &mut Vec<SubtitleTrack>,
-) -> Result<(), String> {
+) -> Result<u16, String> {
     let mut info = TrakInfo {
         track_id: track_index + 1,
         enabled: true,
@@ -397,7 +430,7 @@ fn parse_trak<R: Read + Seek>(
     });
     let flags = TrackFlags {
         enabled: info.enabled,
-        // MP4 has no separate default mark: players start with the enabled tracks.
+        // `mark_defaults` refines it once all the tracks are known.
         default: info.enabled,
         forced: info.forced,
         ..Default::default()
@@ -457,7 +490,7 @@ fn parse_trak<R: Read + Seek>(
         _ => {}
     }
 
-    Ok(())
+    Ok(info.alternate_group)
 }
 
 /// Forced subtitles carry a `kind` box with the DASH role `forced-subtitle`.
@@ -518,6 +551,17 @@ fn parse_tkhd<R: Read + Seek>(
         let mut id_buf = [0u8; 4];
         reader.read_exact(&mut id_buf).map_err(|e| e.to_string())?;
         info.track_id = u32::from_be_bytes(id_buf);
+    }
+
+    // After the duration, 8 reserved bytes and the layer.
+    let group_offset = if version == 1 { 46 } else { 34 };
+    if end.saturating_sub(start) >= group_offset + 2 {
+        reader
+            .seek(SeekFrom::Start(start.saturating_add(group_offset)))
+            .map_err(|e| e.to_string())?;
+        let mut group = [0u8; 2];
+        reader.read_exact(&mut group).map_err(|e| e.to_string())?;
+        info.alternate_group = u16::from_be_bytes(group);
     }
     Ok(())
 }

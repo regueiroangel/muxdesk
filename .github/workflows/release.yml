@@ -27,6 +27,11 @@ jobs:
       - name: Install ffmpeg (Windows)
         if: runner.os == 'Windows'
         run: choco install ffmpeg --no-progress -y
+      - name: Check formatting (Linux)
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+      - name: Lint (both platforms)
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --locked
 
   linux:

@@ -3,6 +3,8 @@
 //! stdout carries only protocol messages. Every tool that writes needs
 //! `confirm: true` and answers with a preview without it; `muxdesk_clip` is the
 //! exception because it only creates a new file and never overwrites one.
+//!
+//! With `MUXDESK_ALLOWED_ROOTS` set, every path argument has to be inside its folders.
 
 use crate::TrackEdits;
 use crate::ops::{self, Refresh, SyncRequest, SyncTarget};
@@ -14,11 +16,17 @@ use muxdesk_core::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+/// Offered to clients that ask for a version we do not know, or for none.
 const DEFAULT_PROTOCOL: &str = "2025-03-26";
+/// Longest request accepted, so a line that never ends cannot use up the memory.
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Folders the client may touch, separated like in `PATH`. Unset means anywhere.
+const ALLOWED_ROOTS_ENV: &str = "MUXDESK_ALLOWED_ROOTS";
 const DEFAULT_PROFILE: &str = "vaapi_modest";
 /// Files listed when the caller sets no `limit`, to keep a big library readable.
 const DEFAULT_LIMIT: usize = 100;
@@ -55,17 +63,23 @@ pub fn serve() -> Result<(), String> {
     loop {
         line.clear();
         // Bytes instead of `lines()`: one bad character must not end the session.
-        if input
+        let read = (&mut input)
+            .take(MAX_LINE_BYTES as u64 + 1)
             .read_until(b'\n', &mut line)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
+            .map_err(|e| e.to_string())?;
+        if read == 0 {
             return Ok(());
         }
-        if line.trim_ascii().is_empty() {
-            continue;
-        }
-        let Some(response) = handle_line(&line) else {
+        let response = if read > MAX_LINE_BYTES && !line.ends_with(b"\n") {
+            input.skip_until(b'\n').map_err(|e| e.to_string())?;
+            let message = format!("Parse error: the message is over {MAX_LINE_BYTES} bytes");
+            Some(rpc_error(&Value::Null, PARSE_ERROR, &message))
+        } else if line.trim_ascii().is_empty() {
+            None
+        } else {
+            handle_line(&line)
+        };
+        let Some(response) = response else {
             continue;
         };
         let mut stdout = std::io::stdout().lock();
@@ -107,13 +121,20 @@ fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
 /// `None` for notifications, which must not be answered.
 fn handle_message(message: &Value) -> Option<Value> {
     let id = message.get("id");
+    let valid_id = matches!(
+        id,
+        None | Some(Value::Null | Value::String(_) | Value::Number(_))
+    );
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || !valid_id {
+        return Some(rpc_error(&Value::Null, INVALID_REQUEST, "Invalid Request"));
+    }
     let Some(method) = message.get("method").and_then(Value::as_str) else {
         // An answer to something we never asked, not a request.
         if message.get("result").is_some() || message.get("error").is_some() {
             return None;
         }
         let id = id.unwrap_or(&Value::Null);
-        return Some(rpc_error(id, INVALID_REQUEST, "Invalid request"));
+        return Some(rpc_error(id, INVALID_REQUEST, "Invalid Request"));
     };
     let id = id?;
     let params = message.get("params").unwrap_or(&Value::Null);
@@ -129,6 +150,7 @@ fn handle_message(message: &Value) -> Option<Value> {
 fn initialize(params: &Value) -> Value {
     let version = params["protocolVersion"]
         .as_str()
+        .filter(|version| SUPPORTED_PROTOCOL_VERSIONS.contains(version))
         .unwrap_or(DEFAULT_PROTOCOL);
     json!({
         "protocolVersion": version,
@@ -300,8 +322,22 @@ impl Arguments<'_> {
         Ok(list)
     }
 
+    /// The only way to read a path, so none escapes `MUXDESK_ALLOWED_ROOTS`.
+    fn optional_path(&self, key: &str) -> Result<Option<PathBuf>, String> {
+        let path = self.text(key)?.map(PathBuf::from);
+        if let Some(path) = &path {
+            check_allowed(key, path)?;
+        }
+        Ok(path)
+    }
+
+    fn required_path(&self, key: &str) -> Result<PathBuf, String> {
+        self.optional_path(key)?
+            .ok_or_else(|| format!("missing required argument '{key}'"))
+    }
+
     fn path(&self) -> Result<PathBuf, String> {
-        self.required("path").map(PathBuf::from)
+        self.required_path("path")
     }
 
     fn recursive(&self) -> Result<bool, String> {
@@ -341,6 +377,62 @@ impl Arguments<'_> {
             ext_sub_lang: self.text("ext_sub_lang")?,
             relabel,
         })
+    }
+}
+
+fn check_allowed(key: &str, path: &Path) -> Result<(), String> {
+    let Some(allowed) = std::env::var_os(ALLOWED_ROOTS_ENV).filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    // A root that does not exist allows nothing, instead of lifting the limit.
+    let roots: Vec<_> = std::env::split_paths(&allowed)
+        .filter(|root| !root.as_os_str().is_empty())
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
+    if is_inside(path, &roots) {
+        return Ok(());
+    }
+    Err(format!(
+        "'{key}' is outside the folders allowed by {ALLOWED_ROOTS_ENV}: {}",
+        path.display()
+    ))
+}
+
+/// Whether `path` is in one of `roots`, which are canonical, after following links and `..`.
+fn is_inside(path: &Path, roots: &[PathBuf]) -> bool {
+    // A bare file name has an empty parent, which cannot be resolved.
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    let inside = |path: &Path| {
+        resolve(path).is_some_and(|real| roots.iter().any(|root| real.starts_with(root)))
+    };
+    // Files are replaced and get their backups where the path says, not where a link
+    // leads, so the folder that holds a file has to be allowed as well.
+    inside(&path) && (path.is_dir() || path.parent().is_some_and(inside))
+}
+
+/// The real location of an absolute `path`, whose last parts may not exist yet. `None` when it
+/// cannot be known: a broken link, a `..` after a missing folder, no permission.
+fn resolve(path: &Path) -> Option<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(real) => {
+                return Some(
+                    missing
+                        .iter()
+                        .rev()
+                        .fold(real, |path, name| path.join(name)),
+                );
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return None,
+            Err(_) if existing.symlink_metadata().is_ok() => return None,
+            Err(_) => {}
+        }
+        missing.push(existing.file_name()?.to_os_string());
+        existing.pop();
     }
 }
 
@@ -426,6 +518,10 @@ fn check(args: &Arguments) -> ToolResult {
     let profile = args
         .text("profile")?
         .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
+    let profile_path = Path::new(&profile);
+    if profile_path.is_file() || profile_path.components().count() > 1 {
+        check_allowed("profile", profile_path)?;
+    }
     let only = args
         .list("only")?
         .iter()
@@ -452,7 +548,7 @@ fn check(args: &Arguments) -> ToolResult {
 
 /// `muxdesk_plan`, and `muxdesk_apply` when `execute` is true.
 fn plan(args: &Arguments, execute: bool) -> ToolResult {
-    let rule_path = args.text("rule_path")?.map(PathBuf::from);
+    let rule_path = args.optional_path("rule_path")?;
     let mut rule = args.track_edits()?.into_rule(rule_path.as_deref())?;
     // Giving up the way back has to be asked for here, not inherited from a file.
     rule.keep_backup = args.flag("keep_backup", true)?;
@@ -563,8 +659,8 @@ fn undo(args: &Arguments) -> ToolResult {
 }
 
 fn sync(args: &Arguments) -> ToolResult {
-    let out = args.text("out")?.map(PathBuf::from);
-    let subtitle = args.text("subtitle")?.map(PathBuf::from);
+    let out = args.optional_path("out")?;
+    let subtitle = args.optional_path("subtitle")?;
     let target = match (args.count("internal_sub")?, subtitle) {
         (Some(_), Some(_)) => return Err("give subtitle or internal_sub, not both".to_string()),
         (Some(_), None) if out.is_some() => {
@@ -574,13 +670,17 @@ fn sync(args: &Arguments) -> ToolResult {
             );
         }
         (Some(index), None) => SyncTarget::Internal(index),
-        (None, Some(subtitle)) => SyncTarget::External { subtitle, out },
+        (None, Some(subtitle)) => SyncTarget::External {
+            subtitle,
+            out,
+            overwrite: args.flag("overwrite", false)?,
+        },
         (None, None) => return Err("give subtitle or internal_sub".to_string()),
     };
     let auto = args.flag("auto", false)?;
     let confirm = args.flag("confirm", false)?;
     let report = ops::sync(&SyncRequest {
-        video: PathBuf::from(args.required("video")?),
+        video: args.required_path("video")?,
         target,
         offset_ms: args.integer("offset_ms")?.filter(|_| !auto),
         audio_stream: args.count("audio_stream")?.unwrap_or(0),
@@ -611,7 +711,7 @@ fn clip(args: &Arguments) -> ToolResult {
         "lossless" => ClipPreset::LosslessCopy,
         "discord10mb" => ClipPreset::Discord10Mb,
         "shorts" => ClipPreset::Shorts9x16,
-        "vaapi_safe" => ClipPreset::H264VaapiSafe,
+        "vaapi_safe" | "vaapi-safe" => ClipPreset::H264VaapiSafe,
         other => {
             return Err(format!(
                 "unknown preset '{other}'; use lossless, discord10mb, shorts or vaapi_safe"
@@ -619,8 +719,8 @@ fn clip(args: &Arguments) -> ToolResult {
         }
     };
     let request = ClipRequest {
-        source_path: PathBuf::from(args.required("video")?),
-        output_path: PathBuf::from(args.required("out")?),
+        source_path: args.required_path("video")?,
+        output_path: args.required_path("out")?,
         start_ms: time("start")?,
         end_ms: time("end")?,
         preset,
@@ -637,23 +737,14 @@ fn jellyfin(args: &Arguments) -> ToolResult {
     let mut cfg = load_jellyfin_config();
     let other_server = match args.text("url")? {
         Some(url) => {
-            let saved = cfg.normalized_base_url();
-            cfg.base_url = url;
-            if cfg
-                .base_url
-                .contains(|c: char| c.is_whitespace() || c.is_control())
-            {
+            if url.contains(|c: char| c.is_whitespace() || c.is_control()) {
                 return Err("'url' cannot contain spaces".to_string());
             }
-            cfg.normalized_base_url() != saved
+            // Sending the saved key wherever a prompt says would hand it to a stranger.
+            ops::use_server(&mut cfg, url)
         }
         None => false,
     };
-    if other_server {
-        // The saved key is only for the saved server. Sending it wherever a prompt
-        // says would hand an administrator key to a stranger.
-        cfg.api_key.clear();
-    }
     if let Some(id) = args.text("library_id")? {
         if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             return Err("'library_id' may only contain letters, digits and dashes".to_string());
@@ -836,7 +927,8 @@ fn tool_list() -> Vec<Value> {
                 "auto": boolean(false, "Detect the offset even if offset_ms is given"),
                 "audio_stream": {"type": "integer", "minimum": 0, "default": 0, "description": "Zero-based audio track to listen to"},
                 "max_search_ms": {"type": "integer", "minimum": 0, "default": 15000, "description": "Widest offset to look for"},
-                "out": string("Write the shifted external subtitle here instead of replacing it"),
+                "out": string("Write the shifted external subtitle here (.srt, .ass, .ssa or .vtt) instead of replacing it"),
+                "overwrite": boolean(false, "Let out replace a file that already exists"),
                 "confirm": boolean(false, "Must be true to write the result"),
             }),
         ),
@@ -848,7 +940,7 @@ fn tool_list() -> Vec<Value> {
                 "video": string("Absolute path of the source video"),
                 "start": string("Start time: HH:MM:SS.mmm, MM:SS, seconds or 1500ms"),
                 "end": string("End time, in the same formats"),
-                "preset": {"type": "string", "enum": ["lossless", "discord10mb", "shorts", "vaapi_safe"], "description": "Export preset"},
+                "preset": {"type": "string", "enum": ["lossless", "discord10mb", "shorts", "vaapi_safe", "vaapi-safe"], "description": "Export preset; vaapi-safe is the same as vaapi_safe"},
                 "out": string("Absolute path of the new file"),
                 "audio_stream": {"type": "integer", "minimum": 0, "description": "Zero-based audio track to include"},
                 "no_hw": boolean(false, "Do not use hardware encoding even when available"),

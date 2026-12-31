@@ -404,11 +404,22 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
             let _ = Progress::indeterminate("rescan_indeterminate")
                 .label(ts!("Reescaneando la carpeta", "Rescanning the folder"))
                 .show(ui, &t);
-            let label = state
+            let mut label = state
                 .scan_progress
                 .as_ref()
                 .map(|p| format!("{}/{}", p.processed, p.discovered))
                 .unwrap_or_default();
+            // The list below is still the previous folder's: say which is next.
+            if let Some(next) = &state.pending_scan_folder
+                && state.current_folder.as_ref() != Some(next)
+            {
+                let name = next.file_name().unwrap_or(next.as_os_str());
+                label = tr!(
+                    "Abriendo {} {label}",
+                    "Opening {} {label}",
+                    name.to_string_lossy()
+                );
+            }
             if !label.is_empty() {
                 ui.label(
                     RichText::new(label)
@@ -715,7 +726,7 @@ pub fn show_file_table(ui: &mut egui::Ui, state: &mut AppState) {
         } else {
             state.checked_paths.remove(&path);
         }
-        state.plans_dirty = true;
+        state.mark_plans_dirty();
     }
 
     ui.add_space(6.0);
@@ -833,7 +844,7 @@ fn show_table_footer(ui: &mut egui::Ui, t: &Tokens, state: &mut AppState) {
                     state.checked_paths.insert(path);
                 }
             }
-            state.plans_dirty = true;
+            state.mark_plans_dirty();
         }
         if selected > 0 {
             if Button::new(ts!("Quitar selección", "Clear selection"))
@@ -843,7 +854,7 @@ fn show_table_footer(ui: &mut egui::Ui, t: &Tokens, state: &mut AppState) {
                 .clicked()
             {
                 state.checked_paths.clear();
-                state.plans_dirty = true;
+                state.mark_plans_dirty();
             }
             // The batch tab has its own primary button.
             if state.right_tab != RightTab::BatchEditor {

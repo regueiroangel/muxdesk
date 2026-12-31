@@ -7,6 +7,7 @@ use crate::{tr, ts};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -107,12 +108,8 @@ pub fn build_temp_path(source: &Path) -> PathBuf {
         .extension()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "mkv".to_string());
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    parent.join(format!(".{stem}.muxdesk.tmp.{pid}.{nanos}.{ext}"))
+    let unique = crate::fsutil::unique_suffix();
+    parent.join(format!(".{stem}.muxdesk.tmp.{unique}.{ext}"))
 }
 
 pub fn build_backup_path(source: &Path) -> Result<PathBuf, String> {
@@ -120,59 +117,75 @@ pub fn build_backup_path(source: &Path) -> Result<PathBuf, String> {
 }
 
 /// Build lossless `ffmpeg` arguments (`-c copy`) for a FilePlan.
+///
+/// Paths that are not valid Unicode are only approximated here; `execute_plan` passes
+/// them to the tool as they are.
 pub fn build_ffmpeg_args(plan: &FilePlan, temp_output: &Path) -> Vec<String> {
-    let mut args = vec![
-        "-y".to_string(),
-        "-hide_banner".to_string(),
-        "-loglevel".to_string(),
-        "warning".to_string(),
-        "-progress".to_string(),
-        "pipe:1".to_string(),
-        "-nostats".to_string(),
-        "-i".to_string(),
-        plan.source_path.to_string_lossy().into_owned(),
+    lossy_args(&ffmpeg_args(plan, temp_output))
+}
+
+fn ffmpeg_args(plan: &FilePlan, temp_output: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "warning".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
+        "-i".into(),
+        plan.source_path.clone().into(),
     ];
 
     for ext in &plan.external_subs_to_add {
-        args.push("-i".to_string());
-        args.push(ext.path.to_string_lossy().into_owned());
+        args.push("-i".into());
+        args.push(ext.path.clone().into());
     }
 
-    // Map video streams verbatim
+    // Map video streams verbatim. Only `ffprobe` reads the other containers, and it leaves
+    // cover art out of the count, which is what `V` means for ffmpeg.
+    let video_kind = match plan.container {
+        ContainerKind::Mkv
+        | ContainerKind::WebM
+        | ContainerKind::Mp4
+        | ContainerKind::M4v
+        | ContainerKind::Mov => "v",
+        _ => "V",
+    };
     for v in &plan.video_ops {
-        args.push("-map".to_string());
-        args.push(format!("0:v:{}", v.orig_stream_index));
+        args.push("-map".into());
+        args.push(format!("0:{video_kind}:{}", v.orig_stream_index).into());
     }
 
     // Map kept audio streams in desired order
     let kept_audio = plan.kept_audio_ordered();
     for a in &kept_audio {
-        args.push("-map".to_string());
-        args.push(format!("0:a:{}", a.orig_stream_index));
+        args.push("-map".into());
+        args.push(format!("0:a:{}", a.orig_stream_index).into());
     }
 
     // Map kept internal subtitles in desired order
     let kept_subs = plan.kept_subtitles_ordered();
     for s in &kept_subs {
-        args.push("-map".to_string());
-        args.push(format!("0:s:{}", s.orig_stream_index));
+        args.push("-map".into());
+        args.push(format!("0:s:{}", s.orig_stream_index).into());
     }
 
     // Map newly attached external subtitles (input indices 1..=N)
     for (idx, _ext) in plan.external_subs_to_add.iter().enumerate() {
-        args.push("-map".to_string());
-        args.push(format!("{}:0", idx + 1));
+        args.push("-map".into());
+        args.push(format!("{}:0", idx + 1).into());
     }
 
     // Keep fonts/attachments for MKV containers
     if plan.container == ContainerKind::Mkv {
-        args.push("-map".to_string());
-        args.push("0:t?".to_string());
+        args.push("-map".into());
+        args.push("0:t?".into());
     }
 
     // Stream-copy everything losslessly!
-    args.push("-c".to_string());
-    args.push("copy".to_string());
+    args.push("-c".into());
+    args.push("copy".into());
 
     // MP4/MOV/M4V containers require mov_text for text subtitles when attaching .srt/.ass
     let is_mp4_family = matches!(
@@ -180,60 +193,60 @@ pub fn build_ffmpeg_args(plan: &FilePlan, temp_output: &Path) -> Vec<String> {
         ContainerKind::Mp4 | ContainerKind::M4v | ContainerKind::Mov
     );
     if is_mp4_family && !plan.external_subs_to_add.is_empty() {
-        args.push("-c:s".to_string());
-        args.push("mov_text".to_string());
+        args.push("-c:s".into());
+        args.push("mov_text".into());
     }
 
     // Apply video dispositions on OUTPUT stream indices
     for (out_idx, v) in plan.video_ops.iter().enumerate() {
-        args.push(format!("-disposition:v:{out_idx}"));
-        args.push(ffmpeg_track_disposition(v.new_default, v.new_forced, v));
+        args.push(format!("-disposition:v:{out_idx}").into());
+        args.push(ffmpeg_track_disposition(v.new_default, v.new_forced, v).into());
     }
 
     // Apply audio metadata & dispositions on OUTPUT stream indices
     for (out_idx, a) in kept_audio.iter().enumerate() {
-        args.push(format!("-metadata:s:a:{out_idx}"));
-        args.push(format!("language={}", a.new_language));
+        args.push(format!("-metadata:s:a:{out_idx}").into());
+        args.push(format!("language={}", a.new_language).into());
         if let Some(title) = &a.new_title {
-            args.push(format!("-metadata:s:a:{out_idx}"));
-            args.push(format!("title={title}"));
+            args.push(format!("-metadata:s:a:{out_idx}").into());
+            args.push(format!("title={title}").into());
         }
-        args.push(format!("-disposition:a:{out_idx}"));
-        args.push(ffmpeg_track_disposition(a.new_default, a.new_forced, a));
+        args.push(format!("-disposition:a:{out_idx}").into());
+        args.push(ffmpeg_track_disposition(a.new_default, a.new_forced, a).into());
     }
 
     // Apply internal subtitle metadata & dispositions on OUTPUT stream indices
     for (out_idx, s) in kept_subs.iter().enumerate() {
-        args.push(format!("-metadata:s:s:{out_idx}"));
-        args.push(format!("language={}", s.new_language));
+        args.push(format!("-metadata:s:s:{out_idx}").into());
+        args.push(format!("language={}", s.new_language).into());
         if let Some(title) = &s.new_title {
-            args.push(format!("-metadata:s:s:{out_idx}"));
-            args.push(format!("title={title}"));
+            args.push(format!("-metadata:s:s:{out_idx}").into());
+            args.push(format!("title={title}").into());
         }
-        args.push(format!("-disposition:s:{out_idx}"));
-        args.push(ffmpeg_track_disposition(s.new_default, s.new_forced, s));
+        args.push(format!("-disposition:s:{out_idx}").into());
+        args.push(ffmpeg_track_disposition(s.new_default, s.new_forced, s).into());
     }
 
     // Apply external subtitle metadata & dispositions
     let ext_offset = kept_subs.len();
     for (i, ext) in plan.external_subs_to_add.iter().enumerate() {
         let out_idx = ext_offset + i;
-        args.push(format!("-metadata:s:s:{out_idx}"));
-        args.push(format!("language={}", ext.language));
+        args.push(format!("-metadata:s:s:{out_idx}").into());
+        args.push(format!("language={}", ext.language).into());
         if let Some(title) = &ext.title {
-            args.push(format!("-metadata:s:s:{out_idx}"));
-            args.push(format!("title={title}"));
+            args.push(format!("-metadata:s:s:{out_idx}").into());
+            args.push(format!("title={title}").into());
         }
-        args.push(format!("-disposition:s:{out_idx}"));
-        args.push(ffmpeg_disposition(ext.default, ext.forced));
+        args.push(format!("-disposition:s:{out_idx}").into());
+        args.push(ffmpeg_disposition(ext.default, ext.forced).into());
     }
 
     if is_mp4_family {
-        args.push("-movflags".to_string());
-        args.push("+faststart".to_string());
+        args.push("-movflags".into());
+        args.push("+faststart".into());
     }
 
-    args.push(temp_output.to_string_lossy().into_owned());
+    args.push(temp_output.into());
     args
 }
 
@@ -297,86 +310,88 @@ fn ffmpeg_disposition(default: bool, forced: bool) -> String {
 }
 
 /// Build lossless `mkvmerge` arguments for a FilePlan (MKV/WebM).
+///
+/// Paths that are not valid Unicode are approximated, as in `build_ffmpeg_args`.
 pub fn build_mkvmerge_args(plan: &FilePlan, temp_output: &Path) -> Vec<String> {
-    let mut args = vec![
-        "--gui-mode".to_string(),
-        "-o".to_string(),
-        temp_output.to_string_lossy().into_owned(),
-    ];
+    lossy_args(&mkvmerge_args(plan, temp_output))
+}
+
+fn lossy_args(args: &[OsString]) -> Vec<String> {
+    args.iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn mkvmerge_args(plan: &FilePlan, temp_output: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["--gui-mode".into(), "-o".into(), temp_output.into()];
 
     let kept_audio = plan.kept_audio_ordered();
     let kept_subs = plan.kept_subtitles_ordered();
 
     if kept_audio.is_empty() {
-        args.push("--no-audio".to_string());
+        args.push("--no-audio".into());
     } else {
         let ids: Vec<String> = kept_audio
             .iter()
             .map(|a| a.orig_track_index.to_string())
             .collect();
-        args.push("--audio-tracks".to_string());
-        args.push(ids.join(","));
+        args.push("--audio-tracks".into());
+        args.push(ids.join(",").into());
     }
 
     if kept_subs.is_empty() {
-        args.push("--no-subtitles".to_string());
+        args.push("--no-subtitles".into());
     } else {
         let ids: Vec<String> = kept_subs
             .iter()
             .map(|s| s.orig_track_index.to_string())
             .collect();
-        args.push("--subtitle-tracks".to_string());
-        args.push(ids.join(","));
+        args.push("--subtitle-tracks".into());
+        args.push(ids.join(",").into());
     }
 
     for a in &kept_audio {
         let tid = a.orig_track_index;
-        args.push("--language".to_string());
-        args.push(format!("{tid}:{}", a.new_language));
+        args.push("--language".into());
+        args.push(format!("{tid}:{}", a.new_language).into());
         if let Some(title) = &a.new_title {
-            args.push("--track-name".to_string());
-            args.push(format!("{tid}:{title}"));
+            args.push("--track-name".into());
+            args.push(format!("{tid}:{title}").into());
         }
-        args.push("--default-track-flag".to_string());
-        args.push(format!(
-            "{tid}:{}",
-            if a.new_default { "yes" } else { "no" }
-        ));
-        args.push("--forced-display-flag".to_string());
-        args.push(format!("{tid}:{}", if a.new_forced { "yes" } else { "no" }));
+        args.push("--default-track-flag".into());
+        args.push(format!("{tid}:{}", if a.new_default { "yes" } else { "no" }).into());
+        args.push("--forced-display-flag".into());
+        args.push(format!("{tid}:{}", if a.new_forced { "yes" } else { "no" }).into());
     }
 
     for s in &kept_subs {
         let tid = s.orig_track_index;
-        args.push("--language".to_string());
-        args.push(format!("{tid}:{}", s.new_language));
+        args.push("--language".into());
+        args.push(format!("{tid}:{}", s.new_language).into());
         if let Some(title) = &s.new_title {
-            args.push("--track-name".to_string());
-            args.push(format!("{tid}:{title}"));
+            args.push("--track-name".into());
+            args.push(format!("{tid}:{title}").into());
         }
-        args.push("--default-track-flag".to_string());
-        args.push(format!(
-            "{tid}:{}",
-            if s.new_default { "yes" } else { "no" }
-        ));
-        args.push("--forced-display-flag".to_string());
-        args.push(format!("{tid}:{}", if s.new_forced { "yes" } else { "no" }));
+        args.push("--default-track-flag".into());
+        args.push(format!("{tid}:{}", if s.new_default { "yes" } else { "no" }).into());
+        args.push("--forced-display-flag".into());
+        args.push(format!("{tid}:{}", if s.new_forced { "yes" } else { "no" }).into());
     }
 
-    args.push(plan.source_path.to_string_lossy().into_owned());
+    args.push(plan.source_path.clone().into());
 
     for ext in &plan.external_subs_to_add {
-        args.push("--language".to_string());
-        args.push(format!("0:{}", ext.language));
+        args.push("--language".into());
+        args.push(format!("0:{}", ext.language).into());
         if let Some(title) = &ext.title {
-            args.push("--track-name".to_string());
-            args.push(format!("0:{title}"));
+            args.push("--track-name".into());
+            args.push(format!("0:{title}").into());
         }
-        args.push("--default-track-flag".to_string());
-        args.push(format!("0:{}", if ext.default { "yes" } else { "no" }));
-        args.push("--forced-display-flag".to_string());
-        args.push(format!("0:{}", if ext.forced { "yes" } else { "no" }));
-        args.push(ext.path.to_string_lossy().into_owned());
+        args.push("--default-track-flag".into());
+        args.push(format!("0:{}", if ext.default { "yes" } else { "no" }).into());
+        args.push("--forced-display-flag".into());
+        args.push(format!("0:{}", if ext.forced { "yes" } else { "no" }).into());
+        args.push(ext.path.clone().into());
     }
 
     // Track order specification
@@ -394,8 +409,8 @@ pub fn build_mkvmerge_args(plan: &FilePlan, temp_output: &Path) -> Vec<String> {
         order_spec.push(format!("{}:0", idx + 1));
     }
     if !order_spec.is_empty() {
-        args.push("--track-order".to_string());
-        args.push(order_spec.join(","));
+        args.push("--track-order".into());
+        args.push(order_spec.join(",").into());
     }
 
     args
@@ -468,7 +483,7 @@ pub fn execute_plan(
                 .path
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("mkvmerge")),
-            build_mkvmerge_args(plan, &temp_output),
+            mkvmerge_args(plan, &temp_output),
         ),
         RemuxEngine::Ffmpeg => (
             tools
@@ -476,11 +491,15 @@ pub fn execute_plan(
                 .path
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("ffmpeg")),
-            build_ffmpeg_args(plan, &temp_output),
+            ffmpeg_args(plan, &temp_output),
         ),
     };
 
-    let command_preview = format!("{} {}", bin_path.display(), shell_preview(&args));
+    let command_preview = format!(
+        "{} {}",
+        bin_path.display(),
+        shell_preview(&lossy_args(&args))
+    );
 
     if options.dry_run {
         return RemuxOutcome {
@@ -1219,7 +1238,7 @@ fn validate_track_fields(
     actual_forced: bool,
     expected_forced: bool,
 ) -> Result<(), String> {
-    if !actual_codec.eq_ignore_ascii_case(expected_codec) {
+    if !same_codec(actual_codec, expected_codec) {
         return Err(tr!(
             "{kind} #{pos}: códec inesperado (esperado {expected_codec}, encontrado {actual_codec})",
             "{kind} #{pos}: unexpected codec (expected {expected_codec}, found {actual_codec})"
@@ -1244,6 +1263,12 @@ fn validate_track_fields(
         ));
     }
     Ok(())
+}
+
+/// Tools write the same script subtitles as `ass` or `ssa` depending on their version.
+fn same_codec(actual: &str, expected: &str) -> bool {
+    let is_script = |codec: &str| ["ass", "ssa"].iter().any(|c| codec.eq_ignore_ascii_case(c));
+    actual.eq_ignore_ascii_case(expected) || (is_script(actual) && is_script(expected))
 }
 
 fn expected_external_subtitle_codec(format: &str) -> String {
@@ -1413,6 +1438,33 @@ mod tests {
             err.to_ascii_lowercase().contains("espacio"),
             "expected clear free-space error, got: {err}"
         );
+    }
+
+    #[test]
+    fn ass_and_ssa_are_the_same_codec() {
+        assert!(same_codec("ass", "ssa") && same_codec("SSA", "ass"));
+        assert!(same_codec("aac", "AAC") && !same_codec("ass", "subrip"));
+    }
+
+    #[test]
+    fn temp_paths_never_repeat() {
+        let source = Path::new("/media/Movie.mkv");
+        let paths: std::collections::HashSet<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..500)
+                            .map(|_| build_temp_path(source))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        assert_eq!(paths.len(), 2000);
     }
 
     #[test]
