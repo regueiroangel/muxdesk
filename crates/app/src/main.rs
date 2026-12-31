@@ -1,25 +1,62 @@
 // No console window behind the app on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use muxdesk_core::i18n::{self, Lang};
 use muxdesk_core::ts;
 mod state;
 mod ui;
 
 use eframe::egui;
 use state::{AppState, RightTab};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use tokito_ui::components::Toaster;
 use tokito_ui::{components as c, theme};
+
+/// What the command line asks for: `muxdesk-gui [--lang en|es] [folder or video]`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LaunchArgs {
+    lang: Option<Lang>,
+    path: Option<PathBuf>,
+}
+
+/// Unknown flags are ignored, so a desktop launcher can never stop the app from
+/// opening. After `--` everything is a path, even if it starts with a dash.
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> LaunchArgs {
+    let mut parsed = LaunchArgs::default();
+    let mut args = args.into_iter().peekable();
+    let mut only_paths = false;
+    while let Some(arg) = args.next() {
+        // Paths may not be valid UTF-8; flags always are.
+        match arg.to_str().filter(|a| !only_paths && a.starts_with('-')) {
+            Some("--") => only_paths = true,
+            Some("--lang") => {
+                let value = args.next_if(|v| !v.to_string_lossy().starts_with('-'));
+                if let Some(lang) = value.and_then(|v| Lang::from_locale(v.to_str()?)) {
+                    parsed.lang = Some(lang);
+                }
+            }
+            Some(flag) => {
+                if let Some(lang) = flag.strip_prefix("--lang=").and_then(Lang::from_locale) {
+                    parsed.lang = Some(lang);
+                }
+            }
+            None if parsed.path.is_none() => parsed.path = Some(arg.into()),
+            None => {}
+        }
+    }
+    parsed
+}
 
 struct MuxdeskApp {
     state: AppState,
 }
 
 impl MuxdeskApp {
-    fn new(cc: &eframe::CreationContext<'_>, initial_folder: Option<PathBuf>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         ui::apply_studio_theme(&cc.egui_ctx);
         Self {
-            state: AppState::new(initial_folder),
+            state: AppState::new(initial_path),
         }
     }
 
@@ -32,16 +69,8 @@ impl MuxdeskApp {
                 .map(|f| f.path().to_path_buf())
                 .collect()
         });
-        if let Some(first) = dropped.first() {
-            let target_dir = if first.is_dir() {
-                first.clone()
-            } else {
-                first
-                    .parent()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| first.clone())
-            };
-            self.state.start_scan(target_dir);
+        if let Some(first) = dropped.into_iter().next() {
+            self.state.open_path(first);
         }
 
         // Keyboard shortcuts
@@ -247,9 +276,10 @@ impl MuxdeskApp {
                 ui::table::show_file_table(ui, &mut self.state);
             });
 
-        // Preview dialog, Jellyfin settings dialog and toasts.
+        // Preview, Jellyfin settings and backup dialogs, and toasts.
         ui::preview_modal::show_preview_modal(ui, &mut self.state);
         ui::clips::show_jellyfin_dialog(ui, &mut self.state);
+        ui::topbar::show_backup_dialogs(&ctx, &mut self.state);
         let _ = c::toaster(
             &ctx,
             &t,
@@ -284,7 +314,10 @@ impl eframe::App for MuxdeskApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let initial_folder = std::env::args().nth(1).map(PathBuf::from);
+    let launch = parse_args(std::env::args_os().skip(1));
+    if let Some(lang) = launch.lang {
+        i18n::set_lang(lang);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(ts!(
@@ -306,8 +339,49 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "muxdesk",
         options,
-        Box::new(move |cc| Ok(Box::new(MuxdeskApp::new(cc, initial_folder)))),
+        Box::new(move |cc| Ok(Box::new(MuxdeskApp::new(cc, launch.path)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> (Option<Lang>, Option<PathBuf>) {
+        let parsed = parse_args(args.iter().map(OsString::from));
+        (parsed.lang, parsed.path)
+    }
+
+    #[test]
+    fn language_and_path_are_told_apart() {
+        let video = Some(PathBuf::from("/path/to/video.mkv"));
+        assert_eq!(parse(&[]), (None, None));
+        assert_eq!(parse(&["--lang", "en"]), (Some(Lang::En), None));
+        assert_eq!(parse(&["--lang=es"]), (Some(Lang::Es), None));
+        assert_eq!(parse(&["/media"]), (None, Some("/media".into())));
+        assert_eq!(parse(&["/path/to/video.mkv"]), (None, video.clone()));
+        assert_eq!(
+            parse(&["--lang", "en", "/path/to/video.mkv"]),
+            (Some(Lang::En), video.clone())
+        );
+        assert_eq!(
+            parse(&["/path/to/video.mkv", "--lang=es"]),
+            (Some(Lang::Es), video)
+        );
+    }
+
+    #[test]
+    fn unknown_flags_and_languages_never_become_a_path() {
+        let folder = Some(PathBuf::from("/media"));
+        assert_eq!(parse(&["--what", "-x", "/media"]), (None, folder.clone()));
+        assert_eq!(parse(&["--lang", "fr", "/media"]), (None, folder.clone()));
+        assert_eq!(parse(&["--lang", "--what", "/media"]), (None, folder));
+        assert_eq!(parse(&["--lang"]), (None, None));
+        assert_eq!(
+            parse(&["--", "--lang", "ignored"]),
+            (None, Some("--lang".into()))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -847,6 +921,8 @@ mod headless_screenshots {
         state.remux_outcomes.clear();
         state.expanded_log_idx = None;
         state.pending_apply_without_backup = false;
+        state.pending_restore_folder_backups = false;
+        state.pending_prune_folder_backups = false;
         state.search_query.clear();
         state.status_filter = state::StatusFilter::All;
         state.show_preview = false;
@@ -985,6 +1061,32 @@ mod headless_screenshots {
             height,
             &shots_dir.join(format!("batch-result-{suffix}.png")),
         );
+
+        // Folder backups, before restoring and before cleaning.
+        let backups: Vec<_> = [&names.episode1, &names.episode2]
+            .into_iter()
+            .map(|original| muxdesk_core::BackupEntry {
+                original: original.clone(),
+                backup: original.with_extension("mkv.bak"),
+                meta_path: original.with_extension("mkv.bak.rollback-meta"),
+                size_bytes: 734_003_200,
+            })
+            .collect();
+        app.state.folder_restore_backups = backups.clone();
+        app.state.folder_all_backups = backups;
+        for (name, restore) in [("backups-restore", true), ("backups-clean", false)] {
+            reset_scenario(&mut app.state);
+            app.state.pending_restore_folder_backups = restore;
+            app.state.pending_prune_folder_backups = !restore;
+            render_frame_to_png(
+                &ctx,
+                &mut app,
+                &mut textures,
+                width,
+                height,
+                &shots_dir.join(format!("{name}-{suffix}.png")),
+            );
+        }
 
         // 5. Preview dialog.
         reset_scenario(&mut app.state);

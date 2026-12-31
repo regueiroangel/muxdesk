@@ -32,6 +32,44 @@ impl CompatStatus {
             Self::Transcode => "Transcode",
         }
     }
+
+    /// Reads a status typed by a person or an agent, such as `direct_play` or `remux`.
+    pub fn parse_filter(s: &str) -> Option<Self> {
+        let name = s.trim().to_ascii_lowercase().replace('-', "_");
+        match name.as_str() {
+            "direct_play" | "directplay" | "direct" => Some(Self::DirectPlay),
+            "direct_stream" | "directstream" | "remux" => Some(Self::DirectStream),
+            "transcode" => Some(Self::Transcode),
+            "unknown" | "unverified" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// How many files ended up in each status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatCounts {
+    pub direct_play: usize,
+    pub direct_stream: usize,
+    pub transcode: usize,
+    pub unknown: usize,
+    pub total: usize,
+}
+
+impl CompatCounts {
+    pub fn tally<'a>(reports: impl IntoIterator<Item = &'a DirectPlayReport>) -> Self {
+        let mut counts = Self::default();
+        for report in reports {
+            counts.total += 1;
+            match report.status {
+                CompatStatus::DirectPlay => counts.direct_play += 1,
+                CompatStatus::DirectStream => counts.direct_stream += 1,
+                CompatStatus::Transcode => counts.transcode += 1,
+                CompatStatus::Unknown => counts.unknown += 1,
+            }
+        }
+        counts
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,4 +537,56 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
 
 fn svec(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_filter_accepts_aliases_in_any_case() {
+        for (text, expected) in [
+            ("direct_play", CompatStatus::DirectPlay),
+            ("DirectPlay", CompatStatus::DirectPlay),
+            ("direct", CompatStatus::DirectPlay),
+            ("direct-stream", CompatStatus::DirectStream),
+            ("DIRECTSTREAM", CompatStatus::DirectStream),
+            ("remux", CompatStatus::DirectStream),
+            (" Transcode ", CompatStatus::Transcode),
+            ("unknown", CompatStatus::Unknown),
+            ("unverified", CompatStatus::Unknown),
+        ] {
+            assert_eq!(CompatStatus::parse_filter(text), Some(expected), "{text}");
+        }
+        assert_eq!(CompatStatus::parse_filter("playable"), None);
+        assert_eq!(CompatStatus::parse_filter(""), None);
+    }
+
+    #[test]
+    fn counts_add_up_per_status() {
+        let report = |status| DirectPlayReport {
+            profile_id: "p".to_string(),
+            profile_name: "P".to_string(),
+            status,
+            reasons: Vec::new(),
+        };
+        let reports = [
+            report(CompatStatus::DirectPlay),
+            report(CompatStatus::Transcode),
+            report(CompatStatus::Transcode),
+            report(CompatStatus::DirectStream),
+            report(CompatStatus::Unknown),
+        ];
+        assert_eq!(
+            CompatCounts::tally(&reports),
+            CompatCounts {
+                direct_play: 1,
+                direct_stream: 1,
+                transcode: 2,
+                unknown: 1,
+                total: 5,
+            }
+        );
+        assert_eq!(CompatCounts::tally([]), CompatCounts::default());
+    }
 }

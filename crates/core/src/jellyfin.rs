@@ -29,6 +29,31 @@ impl JellyfinConfig {
     }
 }
 
+/// What can be told about the saved connection without revealing the API key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JellyfinStatus {
+    /// There is a server URL and an API key, so a refresh can be sent.
+    pub configured: bool,
+    pub enabled: bool,
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub library_id: Option<String>,
+    pub config_path: Option<PathBuf>,
+}
+
+pub fn jellyfin_status(cfg: &JellyfinConfig) -> JellyfinStatus {
+    let base_url = cfg.normalized_base_url();
+    let has_api_key = !cfg.api_key.trim().is_empty();
+    JellyfinStatus {
+        configured: !base_url.is_empty() && has_api_key,
+        enabled: cfg.enabled,
+        base_url,
+        has_api_key,
+        library_id: cfg.library_id.clone().filter(|id| !id.trim().is_empty()),
+        config_path: jellyfin_config_path(),
+    }
+}
+
 /// Load `jellyfin.toml` from the user config directory, returning defaults if absent/invalid.
 pub fn load_jellyfin_config() -> JellyfinConfig {
     let Some(path) = jellyfin_config_path() else {
@@ -568,6 +593,26 @@ mod tests {
         };
         assert!(test_connection(&cfg).unwrap_err().contains("401"));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn status_never_contains_the_key() {
+        let cfg = JellyfinConfig {
+            enabled: true,
+            base_url: " http://nas:8096/ ".to_string(),
+            api_key: "very-secret".to_string(),
+            library_id: Some(" ".to_string()),
+        };
+        let status = jellyfin_status(&cfg);
+        assert!(status.configured && status.enabled && status.has_api_key);
+        assert_eq!(status.base_url, "http://nas:8096");
+        assert_eq!(status.library_id, None);
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains("very-secret"), "{json}");
+        assert!(!format!("{status:?}").contains("very-secret"));
+
+        let empty = jellyfin_status(&JellyfinConfig::default());
+        assert!(!empty.configured && !empty.has_api_key);
     }
 
     #[cfg(unix)]

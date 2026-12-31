@@ -2,7 +2,9 @@ use crate::cache::MetadataCache;
 use crate::matcher::ExternalSubtitleIndex;
 use crate::model::{MediaFile, is_supported_subtitle_ext, is_supported_video_ext};
 use crate::parser::inspect_media_file_with_meta;
+use crate::tr;
 use rayon::prelude::*;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Instant, UNIX_EPOCH};
@@ -65,6 +67,111 @@ fn scan_thread_count(options: &ScanOptions) -> usize {
     }
 }
 
+fn discovered(path: &Path, meta: &Metadata) -> DiscoveredVideo {
+    DiscoveredVideo {
+        path: path.to_path_buf(),
+        size_bytes: meta.len(),
+        mtime_secs: meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+    }
+}
+
+/// Scan a folder or a single video file.
+///
+/// A single file gets the same treatment as inside a folder scan: the cache is
+/// reused and the subtitles next to it (or in a `Subs/` subfolder) are paired.
+/// Anything that cannot be read as a video ends up in `ScanResult::errors`.
+pub fn scan_path(
+    path: &Path,
+    options: &ScanOptions,
+    cache: Option<&MetadataCache>,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<&(dyn Fn(ScanProgress) + Sync + Send)>,
+) -> ScanResult {
+    if path.is_dir() {
+        return scan_directory(path, options, cache, cancel, on_progress);
+    }
+    let started = Instant::now();
+    let is_video = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_supported_video_ext);
+    let video = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() && is_video => Ok(discovered(path, &meta)),
+        Ok(_) => Err(tr!(
+            "no es un archivo de vídeo compatible",
+            "not a supported video file"
+        )),
+        Err(e) => Err(tr!(
+            "no se pudo leer el archivo: {e}",
+            "could not read the file: {e}"
+        )),
+    };
+    match video {
+        Ok(video) => {
+            let external_subs = subtitles_beside(path);
+            inspect_videos(
+                path,
+                vec![video],
+                &external_subs,
+                options,
+                cache,
+                cancel,
+                on_progress,
+                started,
+            )
+        }
+        Err(err) => ScanResult {
+            root: path.to_path_buf(),
+            files: Vec::new(),
+            errors: vec![(path.to_path_buf(), err)],
+            cache_hits: 0,
+            elapsed_ms: started.elapsed().as_millis(),
+            cancelled: false,
+        },
+    }
+}
+
+/// Subtitles that could belong to `video`: its folder plus the subfolders the
+/// matcher looks at, so a movie among thousands of folders stays cheap to check.
+fn subtitles_beside(video: &Path) -> Vec<PathBuf> {
+    let parent = video.parent().unwrap_or(Path::new(""));
+    // A bare file name has an empty parent, which cannot be opened as a folder.
+    let bare = parent.as_os_str().is_empty();
+    let folder = if bare { Path::new(".") } else { parent };
+    WalkDir::new(folder)
+        .max_depth(2)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_dir()
+                || entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("sub")
+        })
+        .flatten()
+        .filter(|entry| entry.file_type().is_file())
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(is_supported_subtitle_ext)
+        })
+        .map(|entry| match entry.path().strip_prefix(".") {
+            Ok(relative) if bare => relative.to_path_buf(),
+            _ => entry.into_path(),
+        })
+        .collect()
+}
+
 pub fn scan_directory(
     root: &Path,
     options: &ScanOptions,
@@ -79,6 +186,7 @@ pub fn scan_directory(
     let walker = if options.recursive {
         WalkDir::new(root)
     } else {
+        // One level deeper than the videos, so `Subs/` folders are still seen.
         WalkDir::new(root).max_depth(2)
     };
 
@@ -102,19 +210,12 @@ pub fn scan_directory(
         };
 
         if is_supported_video_ext(ext) {
+            if !options.recursive && entry.depth() > 1 {
+                continue;
+            }
             // Reuse walkdir's cached DirEntry metadata instead of an extra stat syscall per file.
             if let Ok(meta) = entry.metadata() {
-                let mtime_secs = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                videos.push(DiscoveredVideo {
-                    path: path.to_path_buf(),
-                    size_bytes: meta.len(),
-                    mtime_secs,
-                });
+                videos.push(discovered(path, &meta));
             }
         } else if is_supported_subtitle_ext(ext) {
             external_subs.push(path.to_path_buf());
@@ -122,6 +223,30 @@ pub fn scan_directory(
     }
 
     videos.sort_by(|a, b| a.path.cmp(&b.path));
+    inspect_videos(
+        root,
+        videos,
+        &external_subs,
+        options,
+        cache,
+        cancel,
+        on_progress,
+        started,
+    )
+}
+
+/// Read the headers of `videos` (cache first) and pair them with `external_subs`.
+#[allow(clippy::too_many_arguments)]
+fn inspect_videos(
+    root: &Path,
+    videos: Vec<DiscoveredVideo>,
+    external_subs: &[PathBuf],
+    options: &ScanOptions,
+    cache: Option<&MetadataCache>,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<&(dyn Fn(ScanProgress) + Sync + Send)>,
+    started: Instant,
+) -> ScanResult {
     let total = videos.len();
 
     // First resolve cache hits sequentially
@@ -223,7 +348,7 @@ pub fn scan_directory(
 
     // Pair external subtitles to every discovered video file using a directory index.
     if !external_subs.is_empty() {
-        let sub_index = ExternalSubtitleIndex::new(&external_subs);
+        let sub_index = ExternalSubtitleIndex::new(external_subs);
         for media in &mut files {
             media.external_subtitles = sub_index.match_for(&media.path);
         }

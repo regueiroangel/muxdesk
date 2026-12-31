@@ -1,9 +1,9 @@
 use crate::state::AppState;
-use crate::ui::elide_middle;
+use crate::ui::{count_of, elide_middle};
 use eframe::egui::{self, Align, Layout, RichText};
-use muxdesk_core::{i18n::Lang, ts};
+use muxdesk_core::{BackupEntry, format_bytes, i18n::Lang, tr, ts};
 use tokito_ui::components::{
-    ActionSize, ActionVariant, Button, DropdownMenu, MenuItem, TooltipExt,
+    ActionSize, ActionTone, ActionVariant, AlertDialog, Button, DropdownMenu, MenuItem, TooltipExt,
 };
 use tokito_ui::icons::ph;
 
@@ -13,6 +13,8 @@ enum MenuAction {
     AddProfile,
     LoadRule,
     SaveRule,
+    RestoreBackups,
+    CleanBackups,
     Jellyfin,
     Language(Lang),
 }
@@ -130,6 +132,39 @@ pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
                             {
                                 action = Some(MenuAction::SaveRule);
                             }
+                            let restorable = state.folder_restore_backups.len();
+                            let backups = &state.folder_all_backups;
+                            if restorable > 0 || !backups.is_empty() {
+                                m.separator();
+                            }
+                            if restorable > 0
+                                && m.item(
+                                    MenuItem::new(&tr!(
+                                        "Restaurar copias (.bak) ({restorable})",
+                                        "Restore backups (.bak) ({restorable})"
+                                    ))
+                                    .icon(ph::ARROW_COUNTER_CLOCKWISE)
+                                    .disabled(state.backups_blocked()),
+                                )
+                                .clicked()
+                            {
+                                action = Some(MenuAction::RestoreBackups);
+                            }
+                            if !backups.is_empty()
+                                && m.item(
+                                    MenuItem::new(&tr!(
+                                        "Eliminar copias (.bak) ({} · {})",
+                                        "Clean backups (.bak) ({} · {})",
+                                        backups.len(),
+                                        total_size(backups)
+                                    ))
+                                    .icon(ph::TRASH)
+                                    .disabled(state.backups_blocked()),
+                                )
+                                .clicked()
+                            {
+                                action = Some(MenuAction::CleanBackups);
+                            }
                             m.separator();
                             if m.item(
                                 MenuItem::new(ts!("Ajustes de Jellyfin", "Jellyfin settings"))
@@ -161,6 +196,12 @@ pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
                             MenuAction::AddProfile => state.start_load_profile_dialog(),
                             MenuAction::LoadRule => state.start_load_rule_dialog(),
                             MenuAction::SaveRule => state.save_rule_dialog(),
+                            MenuAction::RestoreBackups => {
+                                state.pending_restore_folder_backups = !state.backups_blocked();
+                            }
+                            MenuAction::CleanBackups => {
+                                state.pending_prune_folder_backups = !state.backups_blocked();
+                            }
                             MenuAction::Jellyfin => state.show_jellyfin_dialog = true,
                             MenuAction::Language(lang) => state.set_language(lang),
                         }
@@ -205,4 +246,80 @@ pub fn show_topbar(ui: &mut egui::Ui, state: &mut AppState) {
                 });
             });
         });
+}
+
+fn total_size(backups: &[BackupEntry]) -> String {
+    format_bytes(backups.iter().map(|b| b.size_bytes).sum())
+}
+
+/// "3 copias (1.2 GB)".
+fn backups_summary(backups: &[BackupEntry]) -> String {
+    format!(
+        "{} ({})",
+        count_of(
+            backups.len(),
+            ts!("copia", "backup"),
+            ts!("copias", "backups")
+        ),
+        total_size(backups)
+    )
+}
+
+/// Confirmations for the backup actions of the overflow menu.
+pub fn show_backup_dialogs(ctx: &egui::Context, state: &mut AppState) {
+    let t = tokito_ui::theme::tokens(ctx);
+
+    if state.pending_restore_folder_backups {
+        let mut open = !state.folder_restore_backups.is_empty();
+        let out = AlertDialog::new(
+            "confirm_restore_backups",
+            ts!(
+                "¿Restaurar las copias de esta carpeta?",
+                "Restore the backups in this folder?"
+            ),
+        )
+        .description(tr!(
+            "{}, subcarpetas incluidas. Los originales .bak sustituirán a las versiones limpias, que se pierden.",
+            "{}, subfolders included. The .bak originals will replace the cleaned versions, which are discarded.",
+            backups_summary(&state.folder_restore_backups)
+        ))
+        .action(
+            ts!("Restaurar originales", "Restore originals"),
+            ActionTone::Default,
+        )
+        .cancel(ts!("Cancelar", "Cancel"))
+        .open(&mut open)
+        .show(ctx, &t);
+        state.pending_restore_folder_backups = open;
+        if out.confirmed {
+            state.start_restore_folder_backups();
+        }
+    }
+
+    if state.pending_prune_folder_backups {
+        let mut open = !state.folder_all_backups.is_empty();
+        let out = AlertDialog::new(
+            "confirm_clean_backups",
+            ts!(
+                "¿Eliminar las copias de esta carpeta?",
+                "Delete the backups in this folder?"
+            ),
+        )
+        .description(tr!(
+            "{}, subcarpetas incluidas. Se borran para siempre y ya no se podrá deshacer. Si falta el vídeo original, su copia se conserva.",
+            "{}, subfolders included. They are deleted permanently and undo will no longer be possible. If the original video is missing, its backup is kept.",
+            backups_summary(&state.folder_all_backups)
+        ))
+        .action(
+            ts!("Eliminar copias", "Delete backups"),
+            ActionTone::Destructive,
+        )
+        .cancel(ts!("Cancelar", "Cancel"))
+        .open(&mut open)
+        .show(ctx, &t);
+        state.pending_prune_folder_backups = open;
+        if out.confirmed {
+            state.start_prune_folder_backups();
+        }
+    }
 }

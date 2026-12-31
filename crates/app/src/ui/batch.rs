@@ -824,6 +824,11 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
             "Instala ffmpeg o mkvmerge para aplicar cambios.",
             "Install ffmpeg or mkvmerge to apply changes."
         ))
+    } else if state.backups_busy {
+        Some(ts!(
+            "Esperando a que terminen las copias de seguridad…",
+            "Waiting for the backups to finish…"
+        ))
     } else if changed_plans == 0 {
         Some(ts!(
             "Todavía no hay cambios que aplicar.",
@@ -940,6 +945,7 @@ fn show_batch_footer(ui: &mut egui::Ui, state: &mut AppState, t: &Tokens) {
             undo_clicked = Button::new(ts!("Deshacer", "Undo"))
                 .variant(ActionVariant::Secondary)
                 .leading_icon(ph::ARROW_COUNTER_CLOCKWISE)
+                .disabled(state.backups_busy)
                 .show(ui, t)
                 .tooltip(
                     t,

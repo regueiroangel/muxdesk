@@ -1,0 +1,16 @@
+# Nightly lossless library cleanup and Jellyfin refresh.
+# Copy to /etc/systemd/system/, adjust the paths below,
+# then: sudo systemctl daemon-reload && sudo systemctl enable --now muxdesk-nightly.timer
+# Logs: journalctl -u muxdesk-nightly.service
+
+[Unit]
+Description=muxdesk: lossless cleanup of the TV library and Jellyfin refresh
+Documentation=https://github.com/regueiroangel/muxdesk/blob/main/docs/server.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/muxdesk apply /srv/media/tv --rule /etc/muxdesk/rule.toml --yes --jobs 1 --jellyfin
+Nice=10
+IOSchedulingClass=idle

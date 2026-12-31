@@ -31,7 +31,7 @@ pub(crate) fn build_backup_path(source: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-fn replacement_marker_path(backup: &Path) -> PathBuf {
+pub(crate) fn replacement_marker_path(backup: &Path) -> PathBuf {
     let mut name: OsString = backup.as_os_str().to_os_string();
     name.push(".rollback-meta");
     PathBuf::from(name)
@@ -102,6 +102,15 @@ fn read_marker(backup: &Path) -> Result<Option<FileFingerprint>, String> {
             marker.display()
         )
     })
+}
+
+/// When the file that replaced this backup was written, as recorded at that moment.
+/// Backup numbers get reused after a cleanup, so they do not tell which is newer.
+pub(crate) fn replaced_at(backup: &Path) -> (u64, u32) {
+    match read_marker(backup) {
+        Ok(Some(fp)) => (fp.mtime_secs, fp.mtime_nanos),
+        _ => (0, 0),
+    }
 }
 
 fn undo_install(original: &Path, backup: &Path, temp_output: &Path) {

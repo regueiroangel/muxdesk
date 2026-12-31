@@ -1,20 +1,21 @@
 use eframe::egui;
 use muxdesk_core::{
-    AutoAlignProposal, BatchRule, ClipOutcome, ClipPreset, ClipRequest, CompatReason, CompatStatus,
-    ContainerKind, DirectPlayProfile, DirectPlayReport, FilePlan, JellyfinConfig, MediaFile,
-    MetadataCache, ParserSource, PreviewFrame, ReasonCategory, RemuxOptions, RemuxOutcome,
-    ScanOptions, ScanProgress, SubtitleCue, SubtitleDocument, SyncResult, ToolAvailability,
-    WaveformData, builtin_profiles, cues_near, evaluate_directplay, execute_batch_plans,
-    export_clip, extract_internal_subtitle, extract_preview_frame, extract_short_audio_preview,
-    extract_waveform, format_timecode, load_cached_waveform, load_jellyfin_config,
-    load_profile_from_file, normalize_language, parse_subtitle_file, parse_timecode, plan_file,
-    play_short_preview_external, propose_auto_align, rollback_backup, save_cached_waveform,
-    save_jellyfin_config, scan_directory, shift_internal_subtitle_lossless, shift_subtitle_file,
-    test_connection, trigger_library_refresh,
+    AutoAlignProposal, BackupEntry, BatchRule, ClipOutcome, ClipPreset, ClipRequest, CompatReason,
+    CompatStatus, ContainerKind, DirectPlayProfile, DirectPlayReport, FilePlan, JellyfinConfig,
+    MediaFile, MetadataCache, ParserSource, PreviewFrame, ReasonCategory, RemuxOptions,
+    RemuxOutcome, ScanOptions, ScanProgress, SubtitleCue, SubtitleDocument, SyncResult,
+    ToolAvailability, WaveformData, builtin_profiles, cues_near, evaluate_directplay,
+    execute_batch_plans, export_clip, extract_internal_subtitle, extract_preview_frame,
+    extract_short_audio_preview, extract_waveform, find_all_backups, find_backups, format_bytes,
+    format_timecode, load_cached_waveform, load_jellyfin_config, load_profile_from_file,
+    normalize_language, parse_subtitle_file, parse_timecode, plan_file,
+    play_short_preview_external, propose_auto_align, prune_backup, rollback_backup,
+    save_cached_waveform, save_jellyfin_config, scan_directory, shift_internal_subtitle_lossless,
+    shift_subtitle_file, test_connection, trigger_library_refresh,
 };
 use muxdesk_core::{tr, ts};
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -90,8 +91,12 @@ pub enum BgEvent {
     FolderPicked(PathBuf),
     ProfileLoaded(Result<DirectPlayProfile, String>),
     RuleLoaded(Result<BatchRule, String>),
-    ScanProgress(ScanProgress),
+    ScanProgress {
+        scan_id: u64,
+        progress: ScanProgress,
+    },
     ScanFinished {
+        scan_id: u64,
         root: PathBuf,
         files: Vec<MediaFile>,
         errors: Vec<(PathBuf, String)>,
@@ -110,6 +115,23 @@ pub enum BgEvent {
     RemuxFileOutcome(RemuxOutcome),
     RemuxFinished {
         cancelled: bool,
+    },
+    BackupsLoaded {
+        request_id: u64,
+        restorable: Vec<BackupEntry>,
+        all: Vec<BackupEntry>,
+    },
+    BackupsRestored {
+        folder: PathBuf,
+        /// Backups that are back in place as the original.
+        restored: Vec<PathBuf>,
+        failed: Vec<String>,
+    },
+    BackupsPruned {
+        folder: PathBuf,
+        deleted: Vec<PathBuf>,
+        freed_bytes: u64,
+        failed: Vec<String>,
     },
     WaveformProgress {
         file_path: PathBuf,
@@ -416,6 +438,10 @@ pub struct AppState {
     pub is_scanning: bool,
     pub scan_progress: Option<ScanProgress>,
     pub scan_cancel: Option<Arc<AtomicBool>>,
+    /// Identifies the running scan, so events of a replaced one are ignored.
+    scan_id: u64,
+    /// File to select when the scan of its folder finishes.
+    pending_select: Option<PathBuf>,
 
     pub profiles: Vec<DirectPlayProfile>,
     pub selected_profile_idx: usize,
@@ -453,6 +479,18 @@ pub struct AppState {
     pub remux_outcomes: Vec<RemuxOutcome>,
     pub expanded_log_idx: Option<usize>,
     pub pending_apply_without_backup: bool,
+
+    // --- Backups on disk in the current folder, whoever made them ---
+    /// Newest backup of every file, the only one that can be restored.
+    pub folder_restore_backups: Vec<BackupEntry>,
+    /// Every backup, older numbered ones included.
+    pub folder_all_backups: Vec<BackupEntry>,
+    /// A restore or a cleanup is running.
+    pub backups_busy: bool,
+    pub pending_restore_folder_backups: bool,
+    pub pending_prune_folder_backups: bool,
+    backups_loading: bool,
+    backups_request_id: u64,
 
     pub toast_message: Option<(String, bool)>,
     pub toasts: ToastStack,
@@ -539,7 +577,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(initial_folder: Option<PathBuf>) -> Self {
+    /// `initial_path` is a folder to open, or a video to open and select.
+    pub fn new(initial_path: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::channel();
 
         // PATH-only probe: avoids spawning a worker thread and 4 version subprocesses at startup.
@@ -559,7 +598,7 @@ impl AppState {
             tx,
             rx,
             tools,
-            folder_input: initial_folder
+            folder_input: initial_path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
@@ -571,6 +610,8 @@ impl AppState {
             is_scanning: false,
             scan_progress: None,
             scan_cancel: None,
+            scan_id: 0,
+            pending_select: None,
             profiles,
             selected_profile_idx: default_profile_idx,
             search_query: String::new(),
@@ -602,6 +643,13 @@ impl AppState {
             remux_outcomes: Vec::new(),
             expanded_log_idx: None,
             pending_apply_without_backup: false,
+            folder_restore_backups: Vec::new(),
+            folder_all_backups: Vec::new(),
+            backups_busy: false,
+            pending_restore_folder_backups: false,
+            pending_prune_folder_backups: false,
+            backups_loading: false,
+            backups_request_id: 0,
             toast_message: None,
             toasts: ToastStack::default(),
             show_jellyfin_dialog: false,
@@ -676,8 +724,8 @@ impl AppState {
             jellyfin_op_in_flight: None,
         };
 
-        if let Some(dir) = initial_folder {
-            state.start_scan(dir);
+        if let Some(path) = initial_path {
+            state.open_path(path);
         }
         state
     }
@@ -848,6 +896,21 @@ impl AppState {
         self.reset_file_scoped_state();
     }
 
+    /// Select a file the person opened by name, making sure the table shows it.
+    fn select_opened_file(&mut self, path: PathBuf) {
+        self.select_active_path(path);
+        self.ensure_filtered_cache();
+        let visible = self
+            .cached_filtered_indices
+            .iter()
+            .any(|&idx| Some(&self.entries[idx].media.path) == self.active_file_path.as_ref());
+        if !visible {
+            self.search_query.clear();
+            self.status_filter = StatusFilter::All;
+        }
+        self.scroll_to_active = true;
+    }
+
     pub fn active_entry(&self) -> Option<&FileEntry> {
         let path = self.active_file_path.as_ref()?;
         self.entries.iter().find(|e| &e.media.path == path)
@@ -957,6 +1020,19 @@ impl AppState {
         }
     }
 
+    /// Open a folder, or the folder of a video and select that video.
+    pub fn open_path(&mut self, path: PathBuf) {
+        // `movie.mkv` alone has an empty parent, which cannot be scanned.
+        let path = std::path::absolute(&path).unwrap_or(path);
+        match path.parent() {
+            Some(folder) if path.is_file() => {
+                self.start_scan(folder.to_path_buf());
+                self.pending_select = Some(path);
+            }
+            _ => self.start_scan(path),
+        }
+    }
+
     pub fn start_scan(&mut self, dir: PathBuf) {
         if let Some(prev) = self.scan_cancel.take() {
             prev.store(true, Ordering::Relaxed);
@@ -972,11 +1048,24 @@ impl AppState {
             ));
             return;
         }
+        self.pending_restore_folder_backups = false;
+        self.pending_prune_folder_backups = false;
+        if self.current_folder.as_ref() != Some(&dir) {
+            // The backups belong to the folder that is being left.
+            self.folder_restore_backups.clear();
+            self.folder_all_backups.clear();
+            self.backups_loading = false;
+            self.backups_request_id = self.backups_request_id.wrapping_add(1);
+        }
+        // Refreshing the same folder still owes the selection.
+        self.pending_select
+            .take_if(|file| file.parent() != Some(dir.as_path()));
         self.folder_input = dir.display().to_string();
         self.current_folder = Some(dir.clone());
         self.is_scanning = true;
+        self.scan_id = self.scan_id.wrapping_add(1);
+        let scan_id = self.scan_id;
         self.scan_progress = None;
-        self.toast_message = None;
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.scan_cancel = Some(cancel.clone());
@@ -1001,11 +1090,12 @@ impl AppState {
                 &opts,
                 cache.as_ref(),
                 Some(&cancel),
-                Some(&move |prog| {
-                    let _ = tx_prog.send(BgEvent::ScanProgress(prog));
+                Some(&move |progress| {
+                    let _ = tx_prog.send(BgEvent::ScanProgress { scan_id, progress });
                 }),
             );
             let _ = tx.send(BgEvent::ScanFinished {
+                scan_id,
                 root: res.root,
                 files: res.files,
                 errors: res.errors,
@@ -1051,7 +1141,7 @@ impl AppState {
     }
 
     pub fn start_batch_remux(&mut self) {
-        if self.is_remuxing {
+        if self.is_remuxing || self.backups_busy {
             return;
         }
         self.sync_rule_from_draft();
@@ -1208,6 +1298,116 @@ impl AppState {
                 true,
             ));
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Backups on disk in the current folder
+    // ------------------------------------------------------------------
+
+    /// Restoring or deleting backups must wait for other work on the same files.
+    pub fn backups_blocked(&self) -> bool {
+        self.is_remuxing || self.backups_busy || self.is_scanning
+    }
+
+    /// Look for backups in the current folder on a background thread.
+    pub fn refresh_folder_backups(&mut self) {
+        let Some(dir) = self.current_folder.clone() else {
+            return;
+        };
+        self.backups_request_id = self.backups_request_id.wrapping_add(1);
+        self.backups_loading = true;
+        let request_id = self.backups_request_id;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(BgEvent::BackupsLoaded {
+                request_id,
+                restorable: find_backups(&dir, true),
+                all: find_all_backups(&dir, true),
+            });
+        });
+    }
+
+    /// Put back the newest backup of every file in the folder.
+    pub fn start_restore_folder_backups(&mut self) {
+        self.pending_restore_folder_backups = false;
+        let Some(folder) = self.current_folder.clone() else {
+            return;
+        };
+        if self.backups_blocked() || self.folder_restore_backups.is_empty() {
+            return;
+        }
+        self.backups_busy = true;
+        let backups = self.folder_restore_backups.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let cache = MetadataCache::open_default().ok();
+            let mut restored = Vec::new();
+            let mut failed = Vec::new();
+            for entry in backups {
+                match rollback_backup(&entry.original, &entry.backup) {
+                    Ok(()) => {
+                        if let Some(cache) = &cache {
+                            let _ = cache.invalidate(&entry.original);
+                        }
+                        restored.push(entry.backup);
+                    }
+                    Err(err) => failed.push(format!("{}: {err}", file_label(&entry.original))),
+                }
+            }
+            let _ = tx.send(BgEvent::BackupsRestored {
+                folder,
+                restored,
+                failed,
+            });
+        });
+    }
+
+    /// Delete every backup in the folder for good.
+    pub fn start_prune_folder_backups(&mut self) {
+        self.pending_prune_folder_backups = false;
+        let Some(folder) = self.current_folder.clone() else {
+            return;
+        };
+        if self.backups_blocked() || self.folder_all_backups.is_empty() {
+            return;
+        }
+        self.backups_busy = true;
+        let backups = self.folder_all_backups.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut deleted = Vec::new();
+            let mut freed_bytes = 0;
+            let mut failed = Vec::new();
+            for entry in backups {
+                match prune_backup(&entry) {
+                    Ok(bytes) => {
+                        freed_bytes += bytes;
+                        deleted.push(entry.backup);
+                    }
+                    Err(err) => failed.push(err),
+                }
+            }
+            let _ = tx.send(BgEvent::BackupsPruned {
+                folder,
+                deleted,
+                freed_bytes,
+                failed,
+            });
+        });
+    }
+
+    /// These backups are gone from disk: the last batch can no longer undo with
+    /// them. Returns the outcomes that used one.
+    fn forget_backups<'a>(
+        &'a mut self,
+        gone: &'a [PathBuf],
+    ) -> impl Iterator<Item = &'a mut RemuxOutcome> {
+        self.remux_outcomes.iter_mut().filter_map(|outcome| {
+            outcome
+                .backup_path
+                .take_if(|backup| gone.contains(backup))?;
+            Some(outcome)
+        })
     }
 
     // ------------------------------------------------------------------
@@ -2249,6 +2449,8 @@ impl AppState {
     pub fn has_background_work(&self) -> bool {
         self.is_scanning
             || self.is_remuxing
+            || self.backups_busy
+            || self.backups_loading
             || self.tools.is_none()
             || self.waveform_loading_key.is_some()
             || self.sync_doc_loading_key.is_some()
@@ -2307,10 +2509,15 @@ impl AppState {
                         ));
                     }
                 },
-                BgEvent::ScanProgress(p) => {
-                    self.scan_progress = Some(p);
+                BgEvent::ScanProgress { scan_id, progress } => {
+                    if scan_id == self.scan_id {
+                        self.scan_progress = Some(progress);
+                    }
                 }
+                // A scan that was replaced by a newer one.
+                BgEvent::ScanFinished { scan_id, .. } if scan_id != self.scan_id => {}
                 BgEvent::ScanFinished {
+                    scan_id: _,
                     root,
                     files,
                     errors,
@@ -2380,6 +2587,12 @@ impl AppState {
                         self.scan_elapsed_ms = Some(elapsed_ms);
                         self.entries_rev = self.entries_rev.wrapping_add(1);
 
+                        if let Some(target) = self.pending_select.take()
+                            && self.entries.iter().any(|e| e.media.path == target)
+                        {
+                            self.select_opened_file(target);
+                        }
+
                         // Preserve active selection if still present, else select first file
                         let still_exists = self
                             .active_file_path
@@ -2424,6 +2637,8 @@ impl AppState {
                             .retain(|p| self.entries.iter().any(|e| &e.media.path == p));
                         self.plans_dirty = true;
                     }
+                    // Also covers batches and restores, which end with a rescan.
+                    self.refresh_folder_backups();
                 }
                 BgEvent::RemuxFileProgress {
                     index,
@@ -2490,6 +2705,82 @@ impl AppState {
                     if let Some(dir) = self.current_folder.clone() {
                         self.start_scan(dir);
                     }
+                }
+                BgEvent::BackupsLoaded {
+                    request_id,
+                    restorable,
+                    all,
+                } => {
+                    if request_id == self.backups_request_id {
+                        self.backups_loading = false;
+                        self.folder_restore_backups = restorable;
+                        self.folder_all_backups = all;
+                    }
+                }
+                BgEvent::BackupsRestored {
+                    folder,
+                    restored,
+                    failed,
+                } => {
+                    self.backups_busy = false;
+                    for outcome in self.forget_backups(&restored) {
+                        outcome.log.push_str(ts!(
+                            "\n[DESHACER] Original restaurado desde la copia de seguridad.",
+                            "\n[UNDO] Original restored from the backup."
+                        ));
+                    }
+                    // Before the message: starting a scan clears it.
+                    if self.current_folder.as_ref() == Some(&folder) {
+                        self.start_scan(folder);
+                    }
+                    let done = crate::ui::count_of(
+                        restored.len(),
+                        ts!("archivo restaurado", "file restored"),
+                        ts!("archivos restaurados", "files restored"),
+                    );
+                    self.toast_message = Some(match failed.first() {
+                        None => (format!("{done}."), false),
+                        Some(first) => (
+                            tr!(
+                                "{done}, {} sin restaurar. {first}",
+                                "{done}, {} not restored. {first}",
+                                failed.len()
+                            ),
+                            true,
+                        ),
+                    });
+                }
+                BgEvent::BackupsPruned {
+                    folder,
+                    deleted,
+                    freed_bytes,
+                    failed,
+                } => {
+                    self.backups_busy = false;
+                    self.forget_backups(&deleted).for_each(drop);
+                    if self.current_folder.as_ref() == Some(&folder) {
+                        self.refresh_folder_backups();
+                    }
+                    let done = crate::ui::count_of(
+                        deleted.len(),
+                        ts!("copia eliminada", "backup deleted"),
+                        ts!("copias eliminadas", "backups deleted"),
+                    );
+                    let freed = format_bytes(freed_bytes);
+                    self.toast_message = Some(match failed.first() {
+                        None => (
+                            tr!("{done}, {freed} liberados.", "{done}, {freed} freed."),
+                            false,
+                        ),
+                        Some(first) => (
+                            tr!(
+                                "{done}, {freed} liberados, {} sin borrar. {first}",
+                                "{done}, {freed} freed, {} not deleted. {first}",
+                                failed.len()
+                            ),
+                            true,
+                        ),
+                    });
                 }
                 BgEvent::WaveformProgress {
                     file_path,
@@ -2725,6 +3016,13 @@ impl AppState {
     }
 }
 
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn status_rank(status: CompatStatus) -> u8 {
     match status {
         CompatStatus::DirectPlay => 0,
@@ -2878,5 +3176,225 @@ mod tests {
         );
         assert_eq!(next.default_audio_language.as_deref(), Some("spa"));
         assert!(!next.keep_backup);
+    }
+
+    /// Temporary folder, deleted at the end of the test.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("muxdesk_app_{tag}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, name: &str, content: &str) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            path
+        }
+
+        /// A cleaned `name` with the backup and fingerprint muxdesk leaves.
+        fn cleaned(&self, name: &str, original: &str) -> PathBuf {
+            let path = self.write(name, "clean");
+            self.write(&format!("{name}.bak"), original);
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let since = modified.duration_since(std::time::UNIX_EPOCH).unwrap();
+            self.write(
+                &format!("{name}.bak.rollback-meta"),
+                &format!("5 {} {}\n", since.as_secs(), since.subsec_nanos()),
+            );
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn settle(state: &mut AppState) {
+        for _ in 0..400 {
+            state.poll_events();
+            if !state.has_background_work() {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("background work did not finish");
+    }
+
+    fn outcome(source: &Path) -> RemuxOutcome {
+        let mut backup = source.as_os_str().to_os_string();
+        backup.push(".bak");
+        RemuxOutcome {
+            source_path: source.to_path_buf(),
+            engine: muxdesk_core::RemuxEngine::Ffmpeg,
+            command_preview: String::new(),
+            succeeded: true,
+            skipped: false,
+            cancelled: false,
+            backup_path: Some(backup.into()),
+            log: String::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn launching_with_a_file_selects_it_when_the_scan_finishes() {
+        let tmp = TempDir::new("launch");
+        tmp.write("a.mkv", "x");
+        let target = tmp.write("b.mkv", "x");
+        let mut state = AppState::new(Some(target.clone()));
+        assert_eq!(state.current_folder.as_ref(), Some(&tmp.0));
+        assert_eq!(state.active_file_path, None);
+        settle(&mut state);
+        assert_eq!(state.entries.len(), 2);
+        assert_eq!(state.active_file_path.as_ref(), Some(&target));
+        assert!(state.scroll_to_active);
+
+        // A later refresh respects what the person selected since.
+        let other = tmp.0.join("a.mkv");
+        state.select_active_path(other.clone());
+        state.start_scan(tmp.0.clone());
+        settle(&mut state);
+        assert_eq!(state.active_file_path, Some(other));
+    }
+
+    #[test]
+    fn opening_a_folder_selects_its_first_file() {
+        let tmp = TempDir::new("folder");
+        let first = tmp.write("a.mkv", "x");
+        tmp.write("b.mkv", "x");
+        let mut state = AppState::new(Some(tmp.0.clone()));
+        settle(&mut state);
+        assert_eq!(state.active_file_path, Some(first));
+    }
+
+    #[test]
+    fn a_dropped_file_replaces_the_selection_and_the_running_scan() {
+        let tmp = TempDir::new("drop");
+        tmp.write("one/a.mkv", "x");
+        tmp.write("two/a.mkv", "x");
+        let target = tmp.write("two/b.mkv", "x");
+        let mut state = AppState::new(Some(tmp.0.join("one")));
+        let replaced = state.scan_id;
+        state.search_query = "nothing matches this".into();
+        state.open_path(target.clone());
+
+        // The end of the replaced scan must not count as the end of this one.
+        for cancelled in [true, false] {
+            state
+                .tx
+                .send(BgEvent::ScanFinished {
+                    scan_id: replaced,
+                    root: tmp.0.join("one"),
+                    files: Vec::new(),
+                    errors: Vec::new(),
+                    cache_hits: 0,
+                    elapsed_ms: 0,
+                    cancelled,
+                })
+                .unwrap();
+        }
+        settle(&mut state);
+        assert_eq!(state.current_folder, Some(tmp.0.join("two")));
+        assert_eq!(state.active_file_path, Some(target));
+        assert!(state.search_query.is_empty(), "the file must be visible");
+    }
+
+    #[test]
+    fn a_missing_path_reports_an_error_and_scans_nothing() {
+        let tmp = TempDir::new("missing");
+        let state = AppState::new(Some(tmp.0.join("gone.mkv")));
+        assert!(!state.is_scanning && state.current_folder.is_none());
+        assert!(state.toast_message.is_some_and(|(_, is_err)| is_err));
+    }
+
+    #[test]
+    fn backups_left_by_other_tools_are_found_and_restored() {
+        let tmp = TempDir::new("restore");
+        let movie = tmp.cleaned("Movie.mkv", "original");
+        let edited = tmp.cleaned("Season 1/Show.mkv", "original");
+        let mut state = AppState::new(Some(tmp.0.clone()));
+        settle(&mut state);
+        assert_eq!(state.folder_restore_backups.len(), 2);
+        assert_eq!(state.folder_all_backups.len(), 2);
+
+        // Changed after the cleanup, so restoring it would lose work.
+        std::fs::write(&edited, "edited later").unwrap();
+        state.remux_outcomes = vec![outcome(&movie), outcome(&edited)];
+        state.pending_restore_folder_backups = true;
+        state.start_restore_folder_backups();
+        assert!(state.backups_busy && !state.pending_restore_folder_backups);
+        settle(&mut state);
+
+        assert_eq!(std::fs::read_to_string(&movie).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&edited).unwrap(), "edited later");
+        assert!(!state.backups_busy);
+        assert_eq!(state.folder_restore_backups.len(), 1);
+        assert_eq!(state.folder_restore_backups[0].original, edited);
+        assert_eq!(state.remux_outcomes[0].backup_path, None);
+        assert!(state.remux_outcomes[1].backup_path.is_some());
+        let (message, is_err) = state.toast_message.clone().expect("result message");
+        assert!(is_err && message.contains("Show.mkv"), "{message}");
+    }
+
+    #[test]
+    fn cleaning_backups_keeps_the_only_copy_left() {
+        let tmp = TempDir::new("prune");
+        let movie = tmp.cleaned("Movie.mkv", "original");
+        let lost = tmp.cleaned("Lost.mkv", "original");
+        std::fs::remove_file(&lost).unwrap();
+        let mut state = AppState::new(Some(tmp.0.clone()));
+        settle(&mut state);
+        assert_eq!(state.folder_all_backups.len(), 2);
+
+        state.remux_outcomes = vec![outcome(&movie)];
+        state.pending_prune_folder_backups = true;
+        state.start_prune_folder_backups();
+        assert!(state.backups_busy && !state.pending_prune_folder_backups);
+        settle(&mut state);
+
+        assert_eq!(std::fs::read_to_string(&movie).unwrap(), "clean");
+        assert!(!tmp.0.join("Movie.mkv.bak").exists());
+        assert_eq!(state.folder_all_backups.len(), 1);
+        assert_eq!(state.folder_all_backups[0].original, lost);
+        assert_eq!(state.remux_outcomes[0].backup_path, None);
+        let (message, is_err) = state.toast_message.clone().expect("result message");
+        assert!(is_err && message.contains(&format_bytes(8)), "{message}");
+    }
+
+    #[test]
+    fn backup_actions_wait_for_other_work_and_lists_follow_the_folder() {
+        let tmp = TempDir::new("guards");
+        let movie = tmp.cleaned("one/Movie.mkv", "original");
+        tmp.write("two/Other.mkv", "x");
+        let mut state = AppState::new(Some(tmp.0.join("one")));
+        settle(&mut state);
+
+        state.is_remuxing = true;
+        state.start_restore_folder_backups();
+        state.start_prune_folder_backups();
+        assert!(!state.backups_busy);
+        state.is_remuxing = false;
+
+        // Leaving the folder forgets its backups, even if a late list arrives.
+        let late = BgEvent::BackupsLoaded {
+            request_id: state.backups_request_id,
+            restorable: state.folder_restore_backups.clone(),
+            all: state.folder_all_backups.clone(),
+        };
+        state.pending_prune_folder_backups = true;
+        state.start_scan(tmp.0.join("two"));
+        assert!(state.folder_all_backups.is_empty() && !state.pending_prune_folder_backups);
+        state.tx.send(late).unwrap();
+        settle(&mut state);
+        assert!(state.folder_all_backups.is_empty() && state.folder_restore_backups.is_empty());
+        assert!(movie.with_extension("mkv.bak").exists());
     }
 }

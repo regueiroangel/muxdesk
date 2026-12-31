@@ -20,12 +20,12 @@ pub use clip::{
     ClipOutcome, ClipPreset, ClipRequest, build_clip_args, discord_bitrates, export_clip,
 };
 pub use directplay::{
-    CompatReason, CompatStatus, DirectPlayProfile, DirectPlayReport, ReasonCategory,
+    CompatCounts, CompatReason, CompatStatus, DirectPlayProfile, DirectPlayReport, ReasonCategory,
     VideoCodecLimit, builtin_profiles, evaluate_directplay, find_profile, load_profile_from_file,
 };
 pub use jellyfin::{
-    JellyfinConfig, jellyfin_config_path, load_jellyfin_config, save_jellyfin_config,
-    test_connection, trigger_library_refresh,
+    JellyfinConfig, JellyfinStatus, jellyfin_config_path, jellyfin_status, load_jellyfin_config,
+    save_jellyfin_config, test_connection, trigger_library_refresh,
 };
 pub use matcher::{EpisodeKey, extract_episode_key, match_external_subtitles};
 pub use model::{
@@ -39,14 +39,14 @@ pub use preview::{
     parse_timecode, play_short_preview_external,
 };
 pub use remux::{
-    RemuxEngine, RemuxOptions, RemuxOutcome, RemuxProgress, execute_batch_plans, execute_plan,
-    rollback_backup,
+    BackupEntry, RemuxEngine, RemuxOptions, RemuxOutcome, RemuxProgress, execute_batch_plans,
+    execute_plan, find_all_backups, find_backups, prune_backup, rollback_backup,
 };
 pub use rules::{
     BatchRule, DiffKind, DiffLine, FilePlan, PlannedExternalSub, PlannedTrack, TrackAction,
     TrackKind, plan_file,
 };
-pub use scanner::{ScanOptions, ScanProgress, ScanResult, scan_directory};
+pub use scanner::{ScanOptions, ScanProgress, ScanResult, scan_directory, scan_path};
 pub use sync::{
     AutoAlignProposal, SubtitleCue, SubtitleDocument, SubtitleFormat, SyncResult,
     auto_align_with_alass, cues_near, extract_internal_subtitle, parse_subtitle_file,

@@ -6,6 +6,7 @@ use crate::tools::ToolAvailability;
 use crate::{tr, ts};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
+use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemuxEngine {
@@ -528,6 +530,8 @@ pub fn execute_plan(
 
     let mut child = match crate::tools::command(&bin_path)
         .args(&args)
+        // ffmpeg reads its stdin, which may be a script or the MCP conversation.
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1255,6 +1259,131 @@ fn expected_external_subtitle_codec(format: &str) -> String {
 /// Restore a `.bak` backup created by `execute_plan` back over `original`.
 pub fn rollback_backup(original: &Path, backup: &Path) -> Result<(), String> {
     crate::fsutil::rollback_backup(original, backup)
+}
+
+/// A backup made by muxdesk: `name.ext.bak` with its `.rollback-meta` fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupEntry {
+    pub original: PathBuf,
+    pub backup: PathBuf,
+    pub meta_path: PathBuf,
+    pub size_bytes: u64,
+}
+
+/// Orders the backups of one file from oldest to newest.
+type BackupAge = ((u64, u32), u32);
+
+/// Recognizes `name.ext.bak[.N].rollback-meta` with its backup present. A `.bak`
+/// without fingerprint belongs to someone else and is never listed.
+fn managed_backup(meta_path: &Path) -> Option<(BackupAge, BackupEntry)> {
+    if meta_path.extension()? != "rollback-meta" {
+        return None;
+    }
+    let backup = meta_path.with_extension("");
+    let suffix = backup.extension()?;
+    let (number, unnumbered) = if suffix == "bak" {
+        (0, backup.clone())
+    } else {
+        let number = suffix.to_str()?.parse().ok()?;
+        (number, backup.with_extension(""))
+    };
+    if unnumbered.extension()? != "bak" {
+        return None;
+    }
+    let meta = fs::metadata(&backup).ok().filter(|m| m.is_file())?;
+    let age = (crate::fsutil::replaced_at(&backup), number);
+    let entry = BackupEntry {
+        original: unnumbered.with_extension(""),
+        backup,
+        meta_path: meta_path.to_path_buf(),
+        size_bytes: meta.len(),
+    };
+    Some((age, entry))
+}
+
+/// Backups under a folder, or those of a single file. `target` may also be one
+/// `.bak` file, which then is the only result.
+fn list_backups(target: &Path, recursive: bool) -> Vec<(BackupAge, BackupEntry)> {
+    let markers = |folder: &Path, depth: usize| {
+        WalkDir::new(folder)
+            .max_depth(depth)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.file_type().is_file())
+    };
+    let mut found: Vec<_> = if target.is_dir() {
+        markers(target, if recursive { usize::MAX } else { 1 })
+            .filter_map(|entry| managed_backup(entry.path()))
+            .collect()
+    } else {
+        let folder = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        markers(folder, 1)
+            .filter_map(|entry| managed_backup(&target.with_file_name(entry.file_name())))
+            .filter(|(_, entry)| entry.original == target || entry.backup == target)
+            .collect()
+    };
+    found.sort_by(|(age_a, a), (age_b, b)| (&a.original, age_a).cmp(&(&b.original, age_b)));
+    found
+}
+
+/// The newest muxdesk backup of every file under `target`, which is the only one
+/// that can be put back safely. `target` is a folder, a video or a `.bak` file.
+pub fn find_backups(target: &Path, recursive: bool) -> Vec<BackupEntry> {
+    // Sorted from oldest to newest, so the last one of each file stays.
+    list_backups(target, recursive)
+        .into_iter()
+        .map(|(_, entry)| (entry.original.clone(), entry))
+        .collect::<BTreeMap<_, _>>()
+        .into_values()
+        .collect()
+}
+
+/// Every muxdesk backup under `target`, older numbered ones included.
+pub fn find_all_backups(target: &Path, recursive: bool) -> Vec<BackupEntry> {
+    list_backups(target, recursive)
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+/// Delete a backup and its fingerprint for good and return the freed bytes.
+///
+/// Refuses anything muxdesk did not create, and the last copy of a video whose
+/// original is gone.
+pub fn prune_backup(entry: &BackupEntry) -> Result<u64, String> {
+    let shown = entry.backup.display();
+    let is_ours = entry.meta_path == crate::fsutil::replacement_marker_path(&entry.backup)
+        && entry.meta_path.is_file();
+    if !is_ours {
+        return Err(tr!(
+            "{shown} no es una copia de muxdesk (falta su .rollback-meta); no se borra",
+            "{shown} is not a muxdesk backup (its .rollback-meta is missing); not deleted"
+        ));
+    }
+    if !entry.original.exists() {
+        return Err(tr!(
+            "{shown} es la única copia que queda porque el original ya no existe; no se borra",
+            "{shown} is the only copy left because the original is gone; not deleted"
+        ));
+    }
+    let failed = |path: &Path, e: std::io::Error| {
+        tr!(
+            "no se pudo borrar {}: {e}",
+            "could not delete {}: {e}",
+            path.display()
+        )
+    };
+    let freed = fs::metadata(&entry.backup)
+        .map_err(|e| failed(&entry.backup, e))?
+        .len();
+    // The fingerprint goes last: without it a leftover backup could not be managed.
+    fs::remove_file(&entry.backup).map_err(|e| failed(&entry.backup, e))?;
+    fs::remove_file(&entry.meta_path).map_err(|e| failed(&entry.meta_path, e))?;
+    Ok(freed)
 }
 
 fn shell_preview(args: &[String]) -> String {

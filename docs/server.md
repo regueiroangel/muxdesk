@@ -5,8 +5,8 @@ The command line is a single static file. It runs on any 64-bit Linux, including
 ## Install
 
 ```bash
-tar xzf muxdesk-cli-0.1.0-linux-x86_64.tar.gz
-sudo install -m 755 muxdesk-cli-0.1.0-linux-x86_64/muxdesk /usr/local/bin/
+tar xzf muxdesk-cli-0.1.1-linux-x86_64.tar.gz
+sudo install -m 755 muxdesk-cli-0.1.1-linux-x86_64/muxdesk /usr/local/bin/
 muxdesk tools
 ```
 
@@ -20,7 +20,21 @@ muxdesk check /srv/media --profile generic_tv     # a regular smart TV
 muxdesk check /srv/media --profile chrome_web --json > report.json
 ```
 
+`scan`, `check`, `apply`, `undo` and `backups` accept a single file too, when you only care about one:
+
+```bash
+muxdesk check /srv/media/movie.mkv --profile chrome_web
+```
+
 `muxdesk profiles` lists the built-in devices. For yours, copy `profiles/example-custom.toml`, edit it and pass its path to `--profile`.
+
+On a big library, filter the verdicts you care about and keep the output short:
+
+```bash
+muxdesk check /srv/media --only transcode,direct_stream
+muxdesk check /srv/media --summary
+muxdesk check /srv/media --fail-on-transcode --summary    # exit code 1 if anything would transcode
+```
 
 ## Clean a library
 
@@ -36,6 +50,21 @@ muxdesk apply /srv/media/tv --drop-image-subs --embed-subs
 - On a hard disk, `--jobs 1` is usually the fastest.
 - New files keep the permissions of the original. They keep its owner too when you run muxdesk as that user or as root.
 
+## Keep or free the `.bak` space
+
+`muxdesk backups` lists the copies next to the originals and their metadata files:
+
+```bash
+muxdesk backups /srv/media
+```
+
+When you are happy with the result and have checked a few files, prune them. With `--dry-run` you see what would go first; only the copies muxdesk made are touched.
+
+```bash
+muxdesk backups /srv/media --prune --dry-run
+muxdesk backups /srv/media --prune --yes
+```
+
 ## Refresh Jellyfin
 
 Create a key in Jellyfin (Dashboard, API Keys) and save it once. muxdesk checks it, then stores it readable only by your user.
@@ -45,12 +74,36 @@ muxdesk jellyfin login http://localhost:8096      # asks for the key
 muxdesk apply /srv/media/tv --drop-image-subs --embed-subs --yes --jellyfin
 ```
 
+`muxdesk jellyfin status` shows the saved URL, whether a key is stored and the configured library. It never prints the key.
+
 ## Run it every night
 
 Files that need no change are skipped, and a subtitle is not added again when the video already has a text one in that language, so it is safe to repeat. `--yes` answers the confirmation, because a scheduled job has no terminal.
+
+With systemd, copy the two units in `packaging/systemd/` and adjust the paths inside:
+
+```bash
+sudo cp packaging/systemd/muxdesk-nightly.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now muxdesk-nightly.timer
+```
+
+`journalctl -u muxdesk-nightly.service` shows the log. The timer runs at 04:30 with a random delay of up to 15 minutes, and `Persistent=true` catches up if the server was off.
+
+The same in cron, if you prefer:
 
 ```cron
 30 4 * * * /usr/local/bin/muxdesk apply /srv/media/tv --rule /etc/muxdesk/rule.toml --yes --jobs 1 --jellyfin >> "$HOME/muxdesk.log" 2>&1
 ```
 
 The exit code is 0 when everything went well and 1 when any file failed. A file that fails stays as it was.
+
+## Use it from an AI agent
+
+`muxdesk mcp` starts a built-in MCP server on stdio, so an agent can inspect the library and clean it without you typing commands. Nothing extra to install, and it works over SSH:
+
+```bash
+ssh user@server muxdesk mcp
+```
+
+Point your agent's MCP configuration at that command, or use the CLI with `--json`. The full setup snippets for Claude Desktop, Claude Code, Codex, OpenCode and T3 Code, the tool list and the safe workflow are in [AI agents](agents.md).

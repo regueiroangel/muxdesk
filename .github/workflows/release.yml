@@ -56,12 +56,13 @@ jobs:
           d=muxdesk-$v-linux-x86_64; mkdir $d
           cp target/release/muxdesk-gui target/x86_64-unknown-linux-musl/release/muxdesk $d/
           cp packaging/linux/* assets/icon/muxdesk.svg assets/icon/muxdesk-512.png README.md README.es.md LICENSE $d/
-          cp -r rules profiles $d/
+          cp docs/agents.md docs/server.md $d/
+          cp -r rules profiles skills packaging/systemd $d/
           tar czf out/$d.tar.gz $d
           for a in x86_64 aarch64; do
             d=muxdesk-cli-$v-linux-$a; mkdir $d
-            cp target/$a-unknown-linux-musl/release/muxdesk docs/server.md LICENSE $d/
-            cp -r rules profiles $d/
+            cp target/$a-unknown-linux-musl/release/muxdesk docs/server.md docs/agents.md LICENSE $d/
+            cp -r rules profiles skills packaging/systemd $d/
             tar czf out/$d.tar.gz $d
           done
       - uses: actions/upload-artifact@v4
@@ -84,7 +85,8 @@ jobs:
           target/release/muxdesk.exe profiles
           d=muxdesk-$v-windows-x86_64; mkdir -p out $d
           cp target/release/muxdesk-gui.exe target/release/muxdesk.exe README.md README.es.md LICENSE $d/
-          cp -r rules profiles $d/
+          cp docs/agents.md docs/server.md $d/
+          cp -r rules profiles skills $d/
           7z a out/$d.zip $d
       - uses: actions/upload-artifact@v4
         with:

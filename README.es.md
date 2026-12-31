@@ -34,7 +34,7 @@ Un vídeo da tirones o el procesador del servidor se pone al 100 % porque el tel
 
 - Nada cambia hasta que pulsas aplicar. Antes ves el plan con todos los cambios, también con `--dry-run` en la línea de comandos. `apply` sin `--yes` pide confirmación.
 - El original solo se sustituye después de comprobar el archivo nuevo: que existe, no está vacío y tiene las pistas esperadas.
-- Por defecto se guarda una copia `.bak` junto al original. Se puede desactivar con `--no-backup` o desde la interfaz. Deshaz el último lote desde la interfaz, o cualquiera con `muxdesk undo`.
+- Por defecto se guarda una copia `.bak` junto al original. Se puede desactivar con `--no-backup` o desde la interfaz. Deshaz el último lote desde la interfaz, o cualquiera con `muxdesk undo`; el menú ⋯ también restaura los originales o libera el espacio de las copias `.bak`, incluidas las que dejaron la CLI o un agente de IA.
 - Si el original cambia mientras se prepara el remux o justo antes de sustituirlo, se rechaza la operación y no se toca el archivo.
 
 ## Instalación
@@ -43,10 +43,10 @@ Descarga desde [Releases](https://github.com/regueiroangel/muxdesk/releases).
 
 | Archivo | Para |
 | --- | --- |
-| `muxdesk-0.1.0-windows-x86_64.zip` | Windows 10/11: aplicación de escritorio y línea de comandos |
-| `muxdesk-0.1.0-linux-x86_64.tar.gz` | Linux: aplicación de escritorio y línea de comandos (glibc 2.35 o posterior) |
-| `muxdesk-cli-0.1.0-linux-x86_64.tar.gz` | Servidores y NAS: solo línea de comandos, estático, sin dependencias |
-| `muxdesk-cli-0.1.0-linux-aarch64.tar.gz` | Lo mismo para ARM64 (Raspberry Pi 4/5 con sistema de 64 bits, NAS ARM) |
+| `muxdesk-0.1.1-windows-x86_64.zip` | Windows 10/11: aplicación de escritorio y línea de comandos |
+| `muxdesk-0.1.1-linux-x86_64.tar.gz` | Linux: aplicación de escritorio y línea de comandos (glibc 2.35 o posterior) |
+| `muxdesk-cli-0.1.1-linux-x86_64.tar.gz` | Servidores y NAS: solo línea de comandos, estático, sin dependencias |
+| `muxdesk-cli-0.1.1-linux-aarch64.tar.gz` | Lo mismo para ARM64 (Raspberry Pi 4/5 con sistema de 64 bits, NAS ARM) |
 
 - **Windows:** descomprime y abre `muxdesk-gui.exe`. El programa no está firmado, así que SmartScreen puede preguntar la primera vez.
 - **Linux:** descomprime y ejecuta `./install.sh`. Se instala para tu usuario en `~/.local`; `./install.sh --uninstall` lo quita.
@@ -54,7 +54,7 @@ Descarga desde [Releases](https://github.com/regueiroangel/muxdesk/releases).
 
 Para mirar y comprobar no hace falta nada más. Para aplicar cambios, previsualizar y exportar clips, instala `ffmpeg` (Windows: `winget install Gyan.FFmpeg`). `mkvmerge` y `alass` son opcionales: si están instalados, se usan para remuxar MKV y alinear subtítulos.
 
-La interfaz sigue el idioma del sistema, español o inglés. Cámbialo en el menú ⋯, con `--lang` en la línea de comandos o con `MUXDESK_LANG`.
+La interfaz sigue el idioma del sistema, español o inglés. Cámbialo en el menú ⋯, con `--lang` en la línea de comandos o con `MUXDESK_LANG`. La aplicación de escritorio `muxdesk-gui` también acepta `--lang es|en` y una carpeta o un solo vídeo para abrir al arrancar.
 
 ### Compilar desde el código
 
@@ -75,10 +75,16 @@ cargo build --workspace --release
 muxdesk tools
 muxdesk profiles
 
-# Escanear una carpeta y comprobar la compatibilidad con un perfil
+# Escanear una carpeta, o un solo archivo, y comprobar la compatibilidad con un perfil
 muxdesk scan ~/Vídeos --threads 4
 muxdesk check ~/Vídeos --profile vaapi_modest
 muxdesk check ~/Vídeos --profile ./profiles/example-custom.toml
+muxdesk check ~/Vídeos/peli.mkv --profile chrome_web
+
+# En una biblioteca grande, quédate con los veredictos que te interesan
+muxdesk check ~/Vídeos --only transcode,direct_stream --limit 20
+muxdesk check ~/Vídeos --summary
+muxdesk check ~/Vídeos --fail-on-transcode --summary   # código 1 si algo va a recodificar
 
 # Quitar subtítulos de imagen, meter el .srt que coincida y dejar dos idiomas de audio
 muxdesk apply ~/Vídeos --drop-image-subs --embed-subs --keep-audio es,en --dry-run
@@ -86,6 +92,11 @@ muxdesk apply ~/Vídeos --drop-image-subs --embed-subs --keep-audio es,en
 
 # Volver a los originales
 muxdesk undo ~/Vídeos
+
+# Ver las copias .bak y podarlas cuando ya no las necesites
+muxdesk backups ~/Vídeos
+muxdesk backups ~/Vídeos --prune --dry-run
+muxdesk backups ~/Vídeos --prune --yes
 
 # Lo mismo con un archivo de reglas
 muxdesk apply ~/Vídeos --rule ./rules/anime-es-gl.toml --dry-run
@@ -99,6 +110,22 @@ muxdesk sync ~/Vídeos/sintel.mkv ~/Vídeos/sintel.srt --auto --dry-run
 # Exportar un clip
 muxdesk clip ~/Vídeos/sintel.mkv --start 00:00:01 --end 00:00:03 --preset lossless --out ~/Vídeos/clip.mkv
 ```
+
+Todos los comandos aceptan `--json`, así que los scripts y los agentes pueden leer la salida. `muxdesk jellyfin status` muestra la configuración guardada sin enseñar la clave.
+
+## Agentes de IA y MCP
+
+`muxdesk mcp` arranca un servidor MCP integrado en stdio: once herramientas, sin dependencias, nada que instalar. Un agente puede apuntar a tu equipo o, por SSH, a tu servidor:
+
+```json
+{ "mcpServers": { "muxdesk": { "command": "muxdesk", "args": ["mcp"] } } }
+```
+
+En remoto: `"command": "ssh", "args": ["usuario@servidor", "muxdesk", "mcp"]`.
+
+`apply` es una vista previa por defecto y solo toca archivos cuando el agente confirma. Los fragmentos de configuración para Claude Desktop, Claude Code, Codex, OpenCode y T3 Code, la tabla de herramientas y el flujo seguro están en [muxdesk para agentes de IA](docs/agents.md) (en inglés), y hay una Agent Skill lista para instalar en `skills/muxdesk/SKILL.md`.
+
+La aplicación de escritorio sigue ahí para cuando la quieras: mirar la biblioteca a la vista, arrastrar el desfase del subtítulo sobre la forma de onda o exportar un clip rápido es más fácil a ojo.
 
 ## Velocidad
 
