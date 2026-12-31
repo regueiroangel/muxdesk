@@ -1,9 +1,12 @@
 pub mod cache;
 pub mod clip;
+pub mod device_profiles;
 pub mod directplay;
+pub mod fix;
 mod fsutil;
 pub mod i18n;
 pub mod jellyfin;
+pub mod jellyfin_sessions;
 pub mod matcher;
 pub mod model;
 pub mod parser;
@@ -20,12 +23,18 @@ pub use clip::{
     ClipOutcome, ClipPreset, ClipRequest, build_clip_args, discord_bitrates, export_clip,
 };
 pub use directplay::{
-    CompatCounts, CompatReason, CompatStatus, DirectPlayProfile, DirectPlayReport, ReasonCategory,
-    VideoCodecLimit, builtin_profiles, evaluate_directplay, find_profile, load_profile_from_file,
+    CompatCounts, CompatReason, CompatStatus, DirectPlayProfile, DirectPlayReport, ProfileSource,
+    ReasonCategory, ReasonCode, VideoCodecLimit, builtin_profiles, evaluate_directplay,
+    find_profile, load_profile_from_file,
 };
+pub use fix::{FixLimit, FixOptions, FixProposal, FixStep, media_after_plan, propose_fix};
 pub use jellyfin::{
     JellyfinConfig, JellyfinStatus, jellyfin_config_path, jellyfin_status, load_jellyfin_config,
     save_jellyfin_config, test_connection, trigger_library_refresh,
+};
+pub use jellyfin_sessions::{
+    PathMapping, PlayMethod, PlaybackSession, TranscodeReason, active_sessions, map_server_path,
+    parse_path_mapping, parse_sessions,
 };
 pub use matcher::{EpisodeKey, extract_episode_key, match_external_subtitles};
 pub use model::{
@@ -43,8 +52,9 @@ pub use remux::{
     execute_plan, find_all_backups, find_backups, prune_backup, rollback_backup,
 };
 pub use rules::{
-    BatchRule, DiffKind, DiffLine, FilePlan, PlannedExternalSub, PlannedTrack, TrackAction,
-    TrackKind, plan_file,
+    AudioTarget, BatchRule, DiffKind, DiffLine, FilePlan, PlannedAudioConversion,
+    PlannedExternalSub, PlannedTrack, TrackAction, TrackKind, add_audio_conversion,
+    change_container_to_mp4, mp4_blockers, plan_file,
 };
 pub use scanner::{ScanOptions, ScanProgress, ScanResult, scan_directory, scan_path};
 pub use sync::{

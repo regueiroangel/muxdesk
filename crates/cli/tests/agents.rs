@@ -96,8 +96,13 @@ impl Library {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn mcp");
-        child.stdin.take().unwrap().write_all(input).expect("send");
+        // Feed stdin from a thread while `wait_with_output` drains stdout and stderr,
+        // so a full pipe cannot block both sides.
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        let writer = std::thread::spawn(move || stdin.write_all(&input).expect("send"));
         let out = child.wait_with_output().expect("mcp output");
+        writer.join().expect("stdin writer");
         assert!(out.status.success(), "{}", text(&out.stderr));
         text(&out.stdout)
             .lines()
@@ -877,13 +882,10 @@ fn jellyfin_login_enables_the_connection() {
         .spawn()
         .expect("spawn login");
     let key = format!("{SECRET}\n");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(key.as_bytes())
-        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(key.as_bytes()).unwrap());
     let out = child.wait_with_output().expect("login output");
+    writer.join().expect("stdin writer");
     assert!(
         out.status.success() && out.stderr.is_empty(),
         "{}",

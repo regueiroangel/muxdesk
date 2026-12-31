@@ -314,6 +314,7 @@ fn inspect_videos(
     let parsed_results: Vec<Option<Result<MediaFile, (PathBuf, String)>>> =
         match rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
+            .start_handler(crate::i18n::speak_as_caller())
             .build()
         {
             Ok(pool) => pool.install(|| misses.par_iter().map(parse_one).collect()),

@@ -1,0 +1,59 @@
+# Temporary: only on the test branch, to try the new interface on real Windows and old Linux.
+name: try-rune
+
+on:
+  push:
+    branches: ["test/rune-windows"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --no-progress -y
+      - run: cargo test --workspace --locked --no-fail-fast
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release build
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then export RUSTFLAGS="-C target-feature=+crt-static"; fi
+          cargo build --release --locked -p muxdesk-desktop -p muxdesk-cli
+          ls -l target/release/muxdesk*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: try-${{ matrix.os }}
+          retention-days: 7
+          path: |
+            target/release/muxdesk-desktop
+            target/release/muxdesk-desktop.exe
+            target/release/muxdesk
+            target/release/muxdesk.exe

@@ -87,7 +87,7 @@ The inspection tools (`muxdesk_tools`, `muxdesk_profiles`, `muxdesk_scan`, `muxd
 
 ## CLI with `--json`, for agents without MCP
 
-All commands accept `--json`, and runtime errors are printed as JSON on stderr; invalid CLI arguments still print plain usage text and exit 2. `scan`, `check`, `apply`, `undo` and `backups` accept either a single video file or a directory.
+All commands accept `--json`, and runtime errors are printed as JSON on stderr; invalid CLI arguments still print plain usage text and exit 2. `scan`, `check`, `apply`, `undo` and `backups` accept either a single video file or a directory, and so does `fix`. `fix` never re-encodes the video: it fixes what the verdict allows (audio, subtitles, container) and reports the rest. When it moves a file to MP4 the output has a new name (`movie.mp4`) and the original stays as the `.bak` (`movie.mkv.bak`). `jellyfin sessions` only reads the server; it needs the saved connection or `--url` and `--key`, and `--map SERVER_PATH=LOCAL_PATH` when the server sees the files at other paths, for example in Docker.
 
 ```bash
 muxdesk tools --json
@@ -106,6 +106,17 @@ muxdesk check /srv/media --fail-on-transcode --summary --json
 # Preview, then apply
 muxdesk apply /srv/media/tv --drop-image-subs --embed-subs --dry-run --json
 muxdesk apply /srv/media/tv --drop-image-subs --embed-subs --yes --json
+
+# A plan from the verdict of a profile: audio, subtitles and container, without re-encoding
+muxdesk fix /srv/media/movie.mkv --profile apple_tv_4k --dry-run --json
+muxdesk fix /srv/media/movie.mkv --profile apple_tv_4k --yes --json
+
+# A converted audio track next to the original
+muxdesk apply /srv/media --add-audio aac --dry-run --json
+
+# What Jellyfin is playing right now, with muxdesk's verdict on the same file
+muxdesk jellyfin sessions --profile lg_webos_uhd --json
+muxdesk jellyfin sessions --map /data=/srv/media --json
 
 # Backups and undo
 muxdesk backups /srv/media --json

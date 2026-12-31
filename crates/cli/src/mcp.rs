@@ -866,7 +866,7 @@ fn tool_list() -> Vec<Value> {
             &["path"],
             json!({
                 "path": library_path(),
-                "profile": {"type": "string", "default": DEFAULT_PROFILE, "description": "Built-in profile id (chrome_web, iphone_safari, generic_tv, vaapi_modest) or path to a .toml/.json profile"},
+                "profile": {"type": "string", "default": DEFAULT_PROFILE, "description": "Built-in profile id (the muxdesk_profiles tool lists them) or path to a .toml/.json profile"},
                 "recursive": recursive(),
                 "only": {
                     "type": "array",

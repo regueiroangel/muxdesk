@@ -154,7 +154,7 @@ fn describe_server(body: &str) -> String {
     "Jellyfin".to_string()
 }
 
-fn check_status(status: u16, body: &str) -> Result<(), String> {
+pub(crate) fn check_status(status: u16, body: &str) -> Result<(), String> {
     match status {
         200..=299 => Ok(()),
         401 => Err(ts!(
@@ -217,7 +217,7 @@ pub fn trigger_library_refresh(cfg: &JellyfinConfig) -> Result<String, String> {
     })
 }
 
-fn validate_base_url(cfg: &JellyfinConfig) -> Result<String, String> {
+pub(crate) fn validate_base_url(cfg: &JellyfinConfig) -> Result<String, String> {
     let base = cfg.normalized_base_url();
     if base.is_empty() {
         return Err(ts!(
@@ -298,7 +298,7 @@ fn error_suffix(body: &str) -> String {
     }
 }
 
-fn http_request(
+pub(crate) fn http_request(
     base_url: &str,
     method: &str,
     endpoint: &str,
@@ -407,7 +407,11 @@ fn http_over_tcp(
             Ok(n) => {
                 response.extend_from_slice(&buf[..n]);
                 if response.len() > 4 * 1024 * 1024 {
-                    break;
+                    return Err(ts!(
+                        "La respuesta de Jellyfin es demasiado grande.",
+                        "The Jellyfin response is too large."
+                    )
+                    .to_string());
                 }
             }
             Err(e)
@@ -511,40 +515,79 @@ fn parse_http_response(response: &[u8]) -> Result<(u16, String), String> {
                 "Invalid HTTP status line: '{status_line}'"
             )
         })?;
-    let chunked = lines.any(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
+    let mut chunked = false;
+    let mut content_length = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        } else if name == "content-length" {
+            content_length = Some(value.parse::<usize>().map_err(|_| {
+                tr!(
+                    "Longitud HTTP inválida de Jellyfin: '{value}'",
+                    "Invalid HTTP content length from Jellyfin: '{value}'"
+                )
+            })?);
+        }
+    }
     let body = if chunked {
-        decode_chunked(body_bytes).unwrap_or_else(|| body_bytes.to_vec())
+        decode_chunked(body_bytes)?
+    } else if let Some(expected) = content_length {
+        if body_bytes.len() < expected {
+            return Err(ts!(
+                "Respuesta HTTP truncada de Jellyfin.",
+                "Truncated HTTP response from Jellyfin."
+            )
+            .to_string());
+        }
+        body_bytes[..expected].to_vec()
     } else {
         body_bytes.to_vec()
     };
     Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
-fn decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
+fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
+    let truncated = || {
+        ts!(
+            "Respuesta HTTP truncada o inválida de Jellyfin.",
+            "Truncated or invalid HTTP response from Jellyfin."
+        )
+        .to_string()
+    };
     let mut out = Vec::new();
     let mut pos = 0usize;
     loop {
-        let line_end = data[pos..].windows(2).position(|w| w == b"\r\n")? + pos;
-        let size_line = std::str::from_utf8(&data[pos..line_end]).ok()?;
-        let size_hex = size_line.split(';').next()?.trim();
-        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        let rest = data.get(pos..).ok_or_else(truncated)?;
+        let rel = find_subslice(rest, b"\r\n").ok_or_else(truncated)?;
+        let line_end = pos + rel;
+        let size_line = std::str::from_utf8(&data[pos..line_end]).map_err(|_| truncated())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() {
+            return Err(truncated());
+        }
+        let size = usize::from_str_radix(size_hex, 16).map_err(|_| truncated())?;
         pos = line_end + 2;
         if size == 0 {
-            break;
+            let rest = data.get(pos..).ok_or_else(truncated)?;
+            if rest.starts_with(b"\r\n") || find_subslice(rest, b"\r\n\r\n").is_some() {
+                return Ok(out);
+            }
+            return Err(truncated());
         }
-        let chunk = data.get(pos..pos.checked_add(size)?)?;
+        let end = pos.checked_add(size).ok_or_else(truncated)?;
+        let chunk = data.get(pos..end).ok_or_else(truncated)?;
         out.extend_from_slice(chunk);
-        pos += size;
-        if data.get(pos..pos + 2) == Some(b"\r\n") {
-            pos += 2;
-        } else {
-            break;
+        pos = end;
+        if data.get(pos..pos + 2) != Some(b"\r\n") {
+            return Err(truncated());
         }
+        pos += 2;
     }
-    Some(out)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -565,6 +608,27 @@ mod tests {
         let (status, body) = parse_http_response(raw).unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, "hello");
+    }
+
+    #[test]
+    fn truncated_content_length_is_an_error() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n[{\"Client\":\"x\"}";
+        assert!(parse_http_response(raw).is_err());
+    }
+
+    #[test]
+    fn truncated_chunked_response_is_an_error() {
+        for raw in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n"[..],
+        ] {
+            assert!(
+                parse_http_response(raw).is_err(),
+                "truncated chunked body must fail: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 
     #[test]

@@ -3,13 +3,15 @@
 
 use muxdesk_core::{
     AutoAlignProposal, BackupEntry, BatchRule, ClipOutcome, CompatCounts, CompatStatus,
-    DirectPlayProfile, DirectPlayReport, FilePlan, JellyfinConfig, MediaFile, MetadataCache,
-    RemuxOptions, RemuxOutcome, ScanOptions, ScanResult, SubtitleCue, SubtitleDocument, SyncResult,
-    ToolAvailability, WaveformData, builtin_profiles, cues_near, evaluate_directplay,
+    DirectPlayProfile, DirectPlayReport, FilePlan, FixOptions, FixProposal, JellyfinConfig,
+    MediaFile, MetadataCache, PathMapping, PlaybackSession, RemuxOptions, RemuxOutcome,
+    ScanOptions, ScanResult, SubtitleCue, SubtitleDocument, SyncResult, ToolAvailability,
+    WaveformData, active_sessions, builtin_profiles, cues_near, evaluate_directplay,
     execute_batch_plans, extract_internal_subtitle, extract_waveform, find_profile,
-    load_cached_waveform, load_profile_from_file, parse_subtitle_file, plan_file,
-    propose_auto_align, prune_backup, rollback_backup, save_cached_waveform, scan_path,
-    shift_internal_subtitle_lossless, shift_subtitle_file, trigger_library_refresh,
+    inspect_media_file, load_cached_waveform, load_profile_from_file, map_server_path,
+    parse_subtitle_file, plan_file, propose_auto_align, propose_fix, prune_backup, rollback_backup,
+    save_cached_waveform, scan_path, shift_internal_subtitle_lossless, shift_subtitle_file,
+    trigger_library_refresh,
 };
 use muxdesk_core::{tr, ts};
 use serde_json::{Value, json};
@@ -84,6 +86,14 @@ impl Printable for FilePlan {
         self.source_path.make_printable();
         for sub in &mut self.external_subs_to_add {
             sub.path.make_printable();
+        }
+    }
+}
+
+impl Printable for FixProposal {
+    fn make_printable(&mut self) {
+        if let Some(plan) = &mut self.plan {
+            plan.make_printable();
         }
     }
 }
@@ -182,6 +192,29 @@ pub fn report_json((file, report): &(&MediaFile, &DirectPlayReport)) -> Value {
     })
 }
 
+pub fn fix_item_json(item: &FixItem) -> Value {
+    let mut proposal = item.proposal.clone();
+    proposal.make_printable();
+    let output_path = proposal
+        .plan
+        .as_ref()
+        .map(|plan| plan.output_path().display().to_string());
+    json!({
+        "path": item.path.display().to_string(),
+        "file_name": item.file_name,
+        "before": proposal.before,
+        "after": proposal.after,
+        "plan": proposal.plan,
+        "output_path": output_path,
+        "steps": proposal.steps,
+        "limits": proposal.limits,
+    })
+}
+
+pub fn fix_items_json(items: &[FixItem]) -> Vec<Value> {
+    items.iter().map(fix_item_json).collect()
+}
+
 /// A rule applied to a library: what would change, and the means to do it.
 pub struct Batch {
     pub rule: BatchRule,
@@ -214,19 +247,103 @@ impl Batch {
 
     /// Remux `changed` in place, keeping backups when the rule says so.
     pub fn run(&self, changed: &[FilePlan], jobs: usize) -> Vec<RemuxOutcome> {
-        let options = RemuxOptions {
-            keep_backup: self.rule.keep_backup,
-            dry_run: false,
-            force_engine: None,
-        };
-        execute_batch_plans(
+        execute_changed(
             changed,
             &self.tools,
-            &options,
             self.cache.as_ref(),
-            None,
-            None,
-            jobs.clamp(1, 4),
+            self.rule.keep_backup,
+            jobs,
+        )
+    }
+}
+
+fn execute_changed(
+    changed: &[FilePlan],
+    tools: &ToolAvailability,
+    cache: Option<&MetadataCache>,
+    keep_backup: bool,
+    jobs: usize,
+) -> Vec<RemuxOutcome> {
+    let options = RemuxOptions {
+        keep_backup,
+        dry_run: false,
+        force_engine: None,
+    };
+    execute_batch_plans(
+        changed,
+        tools,
+        &options,
+        cache,
+        None,
+        None,
+        jobs.clamp(1, 4),
+    )
+}
+
+/// One file with its verdict before, predicted after and optional plan.
+pub struct FixItem {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub proposal: FixProposal,
+}
+
+/// A library checked against a profile, with a fix proposal per file.
+pub struct FixBatch {
+    pub profile: DirectPlayProfile,
+    pub items: Vec<FixItem>,
+    pub errors: Vec<(PathBuf, String)>,
+    tools: ToolAvailability,
+    cache: Option<MetadataCache>,
+    keep_backup: bool,
+}
+
+pub fn plan_fix_batch(
+    path: &Path,
+    recursive: bool,
+    profile_arg: &str,
+    options: &FixOptions,
+    keep_backup: bool,
+) -> Result<FixBatch, String> {
+    ensure_path_exists(path)?;
+    let profile = resolve_profile(profile_arg)?;
+    let cache = MetadataCache::open_default().ok();
+    let scan = scan(path, recursive, true, None, cache.as_ref())?;
+    let items = scan
+        .files
+        .iter()
+        .map(|media| FixItem {
+            path: media.path.clone(),
+            file_name: media.file_name.clone(),
+            proposal: propose_fix(media, &profile, options),
+        })
+        .collect();
+    Ok(FixBatch {
+        profile,
+        items,
+        errors: scan.errors,
+        tools: ToolAvailability::detect_fast(),
+        cache,
+        keep_backup,
+    })
+}
+
+impl FixBatch {
+    pub fn changed(&self) -> Vec<FilePlan> {
+        self.items
+            .iter()
+            .filter_map(|item| item.proposal.plan.as_ref())
+            .filter(|plan| plan.has_changes)
+            .cloned()
+            .collect()
+    }
+
+    pub fn run(&self, changed: &[FilePlan], jobs: usize) -> Vec<RemuxOutcome> {
+        execute_changed(
+            changed,
+            &self.tools,
+            self.cache.as_ref(),
+            self.keep_backup,
+            jobs,
         )
     }
 }
@@ -274,6 +391,130 @@ impl Refresh {
             "no se disparó el refresh porque no se aplicó ningún archivo.",
             "no refresh sent because no file was applied."
         )
+    }
+}
+
+/// What muxdesk could say about the local copy of a Jellyfin session's file.
+pub enum LocalCheck {
+    Inspected {
+        path: PathBuf,
+        report: DirectPlayReport,
+    },
+    /// Not an error: Jellyfin may see paths from another machine or container.
+    Missing {
+        path: PathBuf,
+    },
+    NoPath,
+    Error {
+        path: PathBuf,
+        error: String,
+    },
+}
+
+pub struct SessionReport {
+    pub session: PlaybackSession,
+    pub local: LocalCheck,
+}
+
+pub struct SessionsReport {
+    pub profile: DirectPlayProfile,
+    pub sessions: Vec<SessionReport>,
+}
+
+pub fn jellyfin_sessions(
+    cfg: &JellyfinConfig,
+    profile_arg: &str,
+    mappings: &[PathMapping],
+) -> Result<SessionsReport, String> {
+    let profile = resolve_profile(profile_arg)?;
+    let sessions = active_sessions(cfg)?;
+    let allow_ffprobe = muxdesk_core::tools::find_in_path("ffprobe").is_some();
+    let sessions = sessions
+        .into_iter()
+        .map(|session| {
+            let local = match session.server_path.as_deref() {
+                None => LocalCheck::NoPath,
+                Some(server_path) => {
+                    let path = map_server_path(server_path, mappings)
+                        .unwrap_or_else(|| PathBuf::from(server_path));
+                    if !path.is_file() {
+                        LocalCheck::Missing { path }
+                    } else {
+                        match inspect_media_file(&path, allow_ffprobe) {
+                            Ok(media) => LocalCheck::Inspected {
+                                report: evaluate_directplay(&media, &profile),
+                                path,
+                            },
+                            Err(error) => LocalCheck::Error { path, error },
+                        }
+                    }
+                }
+            };
+            SessionReport { session, local }
+        })
+        .collect();
+    Ok(SessionsReport { profile, sessions })
+}
+
+impl SessionReport {
+    pub fn json(&self) -> Value {
+        let session = &self.session;
+        let reasons: Vec<Value> = session
+            .transcode_reasons
+            .iter()
+            .map(|reason| {
+                json!({
+                    "name": reason.name,
+                    "explanation": reason.explanation(),
+                })
+            })
+            .collect();
+        let (local_path, local_state, muxdesk, error) = match &self.local {
+            LocalCheck::Inspected { path, report } => (
+                Some(path.display().to_string()),
+                "inspected",
+                Some(report),
+                None,
+            ),
+            LocalCheck::Missing { path } => {
+                (Some(path.display().to_string()), "missing", None, None)
+            }
+            LocalCheck::NoPath => (None, "no_path", None, None),
+            LocalCheck::Error { path, error } => (
+                Some(path.display().to_string()),
+                "error",
+                None,
+                Some(error.as_str()),
+            ),
+        };
+        json!({
+            "client": session.client,
+            "device_name": session.device_name,
+            "item_name": session.item_name,
+            "series_name": session.series_name,
+            "server_path": session.server_path,
+            "play_method": session.play_method,
+            "transcode_reasons": reasons,
+            "video_direct": session.video_direct,
+            "audio_direct": session.audio_direct,
+            "target_container": session.target_container,
+            "target_video_codec": session.target_video_codec,
+            "target_audio_codec": session.target_audio_codec,
+            "target_bitrate": session.target_bitrate,
+            "local_path": local_path,
+            "local_state": local_state,
+            "muxdesk": muxdesk,
+            "error": error,
+        })
+    }
+}
+
+impl SessionsReport {
+    pub fn json(&self) -> Value {
+        json!({
+            "profile": {"id": self.profile.id, "name": self.profile.name},
+            "sessions": self.sessions.iter().map(SessionReport::json).collect::<Vec<_>>(),
+        })
     }
 }
 

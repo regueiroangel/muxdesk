@@ -2814,6 +2814,8 @@ impl AppState {
                                 reasons: vec![CompatReason {
                                     severity: CompatStatus::Unknown,
                                     category: ReasonCategory::Container,
+                                    code: muxdesk_core::ReasonCode::NoVideoTrack,
+                                    stream_index: None,
                                     message: tr!(
                                         "No se pudo leer el archivo: {err}",
                                         "Could not read the file: {err}"

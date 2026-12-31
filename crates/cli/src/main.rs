@@ -4,14 +4,15 @@ mod ops;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use muxdesk_core::i18n::{self, Lang};
 use muxdesk_core::{
-    BackupEntry, BatchRule, ClipPreset, ClipRequest, CompatStatus, DiffKind, FilePlan,
-    JellyfinConfig, MetadataCache, ScanOptions, ToolAvailability, builtin_profiles, export_clip,
-    find_all_backups, find_backups, format_bytes, format_duration, format_timecode,
-    jellyfin_status, load_jellyfin_config, normalize_language, parse_timecode,
-    save_jellyfin_config, scan_directory, test_connection, trigger_library_refresh,
+    AudioTarget, BackupEntry, BatchRule, ClipPreset, ClipRequest, CompatCounts, CompatStatus,
+    DiffKind, FilePlan, FixOptions, JellyfinConfig, MetadataCache, PathMapping, RemuxOutcome,
+    ScanOptions, ToolAvailability, builtin_profiles, export_clip, find_all_backups, find_backups,
+    format_bytes, format_duration, format_timecode, jellyfin_status, load_jellyfin_config,
+    normalize_language, parse_path_mapping, parse_timecode, save_jellyfin_config, scan_directory,
+    test_connection, trigger_library_refresh,
 };
 use muxdesk_core::{tr, ts};
-use ops::{Refresh, SyncReport, SyncRequest, SyncTarget};
+use ops::{LocalCheck, Refresh, SyncReport, SyncRequest, SyncTarget};
 use serde_json::{Value, json};
 use std::io::{BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -164,6 +165,14 @@ fn parse_lang(value: &str) -> Result<Lang, String> {
     Lang::from_locale(value).ok_or_else(|| "en, es".to_string())
 }
 
+fn parse_audio_target(value: &str) -> Result<AudioTarget, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "aac" => Ok(AudioTarget::Aac),
+        "ac3" => Ok(AudioTarget::Ac3),
+        _ => Err("aac or ac3".to_string()),
+    }
+}
+
 #[derive(Subcommand)]
 enum JellyfinAction {
     /// Show the saved connection, without the API key
@@ -196,6 +205,22 @@ enum JellyfinAction {
         #[arg(long)]
         library: Option<String>,
     },
+    /// Show active playback sessions, why Jellyfin transcodes them, and muxdesk's verdict
+    Sessions {
+        /// Jellyfin base URL (defaults to the saved settings). The saved API key is
+        /// never sent to another server: pass --key for that one
+        #[arg(long)]
+        url: Option<String>,
+        /// Jellyfin API key (defaults to the saved settings)
+        #[arg(long)]
+        key: Option<String>,
+        /// Built-in profile (run `muxdesk profiles` to list them) or path to a .toml/.json
+        #[arg(long, default_value = "vaapi_modest")]
+        profile: String,
+        /// Map a server path to a local path, for Jellyfin in Docker (repeatable), e.g. /media=/mnt/media
+        #[arg(long, value_name = "SERVER_PATH=LOCAL_PATH")]
+        map: Vec<String>,
+    },
 }
 
 #[derive(Args)]
@@ -219,7 +244,7 @@ struct ScanArgs {
 struct CheckArgs {
     /// Folder or video file
     path: PathBuf,
-    /// Built-in profile (chrome_web, iphone_safari, generic_tv, vaapi_modest) or path to a .toml/.json
+    /// Built-in profile (run `muxdesk profiles` to list them) or path to a .toml/.json
     #[arg(long, default_value = "vaapi_modest")]
     profile: String,
     #[arg(long)]
@@ -247,7 +272,51 @@ struct ApplyArgs {
     rule: Option<PathBuf>,
     #[command(flatten)]
     edits: TrackEdits,
+    /// Add a converted compatible audio track (aac or ac3) when the default track needs it
+    #[arg(long, value_name = "CODEC", value_parser = parse_audio_target)]
+    add_audio: Option<AudioTarget>,
     /// Show the exact plan without touching any file
+    #[arg(long)]
+    dry_run: bool,
+    /// Delete the originals for good after a successful remux (no .bak copy)
+    #[arg(long)]
+    no_backup: bool,
+    /// Apply without asking for confirmation
+    #[arg(long)]
+    yes: bool,
+    #[arg(long)]
+    no_recursive: bool,
+    /// Lossless remuxes in parallel (1..=4)
+    #[arg(long, default_value_t = 2)]
+    jobs: usize,
+    /// Jellyfin base URL, to refresh the library after the batch
+    #[arg(long)]
+    jellyfin_url: Option<String>,
+    /// Jellyfin API key for that refresh
+    #[arg(long)]
+    jellyfin_key: Option<String>,
+    /// Jellyfin library or item ID to refresh
+    #[arg(long)]
+    jellyfin_library: Option<String>,
+    /// Refresh Jellyfin after the batch with the saved settings
+    #[arg(long)]
+    jellyfin: bool,
+}
+
+#[derive(Args)]
+struct FixArgs {
+    /// Folder or video file
+    path: PathBuf,
+    /// Built-in profile (run `muxdesk profiles` to list them) or path to a .toml/.json
+    #[arg(long, default_value = "vaapi_modest")]
+    profile: String,
+    /// Codec for converted audio (aac or ac3). Defaults to what the profile supports best
+    #[arg(long, value_name = "CODEC", value_parser = parse_audio_target)]
+    audio: Option<AudioTarget>,
+    /// Remove image subtitles instead of switching to a text subtitle
+    #[arg(long)]
+    drop_image_subs: bool,
+    /// Show the plan without touching any file
     #[arg(long)]
     dry_run: bool,
     /// Delete the originals for good after a successful remux (no .bak copy)
@@ -346,6 +415,8 @@ enum Commands {
     Check(CheckArgs),
     /// Clean tracks and subtitles in batch without re-encoding, from options or a rule file
     Apply(Box<ApplyArgs>),
+    /// Turn the verdict into a lossless plan that fixes what it can
+    Fix(Box<FixArgs>),
     /// Put back the originals from the .bak copies of earlier batches
     Undo(UndoArgs),
     /// List the .bak copies muxdesk keeps and free their space
@@ -451,6 +522,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Scan(args) => run_scan(args, json),
         Commands::Check(args) => run_check(args, json),
         Commands::Apply(args) => run_apply(*args, json),
+        Commands::Fix(args) => run_fix(*args, json),
         Commands::Undo(args) => run_undo(args, json),
         Commands::Backups(args) => run_backups(args, json),
         Commands::Sync(args) => run_sync(args, json),
@@ -609,6 +681,37 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 JellyfinAction::Refresh { url, key, library } => {
                     trigger_library_refresh(&with_overrides(cfg, url, key, library))?
+                }
+                JellyfinAction::Sessions {
+                    url,
+                    key,
+                    profile,
+                    map,
+                } => {
+                    let mappings = map
+                        .iter()
+                        .map(|spec| parse_path_mapping(spec))
+                        .collect::<Result<Vec<PathMapping>, String>>()?;
+                    let report = ops::jellyfin_sessions(
+                        &with_overrides(cfg, url, key, None),
+                        &profile,
+                        &mappings,
+                    )?;
+                    if json {
+                        return print_json(&report.json());
+                    }
+                    if report.sessions.is_empty() {
+                        println!(
+                            "{}",
+                            ts!(
+                                "No hay sesiones activas en Jellyfin.",
+                                "No active Jellyfin sessions."
+                            )
+                        );
+                        return Ok(());
+                    }
+                    print_sessions(&report);
+                    return Ok(());
                 }
             };
             if json {
@@ -937,6 +1040,9 @@ fn with_overrides(
 fn run_apply(args: ApplyArgs, json: bool) -> Result<(), String> {
     ops::ensure_path_exists(&args.path)?;
     let mut rule = args.edits.into_rule(args.rule.as_deref())?;
+    if let Some(target) = args.add_audio {
+        rule.add_compatible_audio = Some(target);
+    }
     if args.no_backup {
         rule.keep_backup = false;
     }
@@ -974,61 +1080,18 @@ fn run_apply(args: ApplyArgs, json: bool) -> Result<(), String> {
         );
         return Ok(());
     }
-    if !changed.is_empty() {
-        let question = tr!(
-            "¿Aplicar cambios a {} archivo(s)?",
-            "Apply changes to {} file(s)?",
-            changed.len()
-        );
-        if !args.yes && !confirm(&question, json)? {
-            return Ok(());
-        }
-        if !json {
-            println!(
-                "{}",
-                tr!(
-                    "Ejecutando {} archivo(s) con {} job(s)...",
-                    "Processing {} file(s) with {} job(s)...",
-                    changed.len(),
-                    args.jobs.clamp(1, 4)
-                )
-            );
-        }
+    if !confirm_changes(&changed, args.yes, args.jobs, json)? {
+        return Ok(());
     }
 
     let outcomes = batch.run(&changed, args.jobs);
-    let succeeded = outcomes.iter().filter(|o| o.succeeded).count();
-    let failed = outcomes.len() - succeeded;
-    if !json {
-        print_outcomes(&changed, &outcomes);
-        println!(
-            "{}",
-            tr!(
-                "\nResultado: {succeeded} aplicados correctamente, {failed} con error.",
-                "\nResult: {succeeded} applied, {failed} failed."
-            )
-        );
-    }
-
-    let requested = args.jellyfin
-        || args.jellyfin_url.is_some()
-        || args.jellyfin_key.is_some()
-        || args.jellyfin_library.is_some();
-    let jellyfin = requested.then(|| {
-        let saved = if args.jellyfin {
-            load_jellyfin_config()
-        } else {
-            JellyfinConfig::default()
-        };
-        with_overrides(
-            saved,
-            args.jellyfin_url,
-            args.jellyfin_key,
-            args.jellyfin_library,
-        )
-    });
-    let refresh = Refresh::after_batch(jellyfin, succeeded);
-
+    let jellyfin = batch_jellyfin(
+        args.jellyfin,
+        args.jellyfin_url,
+        args.jellyfin_key,
+        args.jellyfin_library,
+    );
+    let (succeeded, failed, refresh) = report_batch(&changed, &outcomes, json, jellyfin);
     if json {
         print_json(&json!({
             "dry_run": false,
@@ -1042,18 +1105,7 @@ fn run_apply(args: ApplyArgs, json: bool) -> Result<(), String> {
             "jellyfin": refresh.json(),
         }))?;
     } else {
-        match &refresh {
-            Refresh::NotRequested => {}
-            Refresh::Skipped => println!("Jellyfin: {}", Refresh::skipped_text()),
-            Refresh::Sent(Ok(msg)) => println!("Jellyfin: {msg}"),
-            Refresh::Sent(Err(e)) => eprintln!(
-                "{}",
-                tr!(
-                    "[aviso] No se pudo refrescar la biblioteca de Jellyfin: {e}",
-                    "[warning] Could not refresh the Jellyfin library: {e}"
-                )
-            ),
-        }
+        print_refresh(&refresh);
     }
 
     if failed > 0 {
@@ -1063,6 +1115,277 @@ fn run_apply(args: ApplyArgs, json: bool) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn run_fix(args: FixArgs, json: bool) -> Result<(), String> {
+    ops::ensure_path_exists(&args.path)?;
+    let options = FixOptions {
+        audio_target: args.audio,
+        drop_image_subtitles: args.drop_image_subs,
+    };
+    let batch = ops::plan_fix_batch(
+        &args.path,
+        !args.no_recursive,
+        &args.profile,
+        &options,
+        !args.no_backup,
+    )?;
+    let changed = batch.changed();
+    if !json {
+        print_fix_proposals(&batch, args.dry_run);
+    }
+
+    if args.dry_run {
+        if json {
+            let files = ops::fix_items_json(&batch.items);
+            return print_json(&json!({
+                "dry_run": true,
+                "profile": {"id": batch.profile.id, "name": batch.profile.name},
+                "total_files": batch.items.len(),
+                "changed_files": changed.len(),
+                "errors": ops::errors_json(&batch.errors),
+                "files": files,
+            }));
+        }
+        println!(
+            "{}",
+            tr!(
+                "\nDRY-RUN completado. Ejecuta sin --dry-run para aplicar los cambios lossless.",
+                "\nDRY-RUN finished. Run without --dry-run to apply the lossless changes."
+            )
+        );
+        return Ok(());
+    }
+
+    if changed.is_empty() && !json {
+        println!(
+            "{}",
+            tr!("\nNo hay cambios que aplicar.", "\nNo changes to apply.")
+        );
+        return Ok(());
+    }
+    if !confirm_changes(&changed, args.yes, args.jobs, json)? {
+        return Ok(());
+    }
+
+    let outcomes = batch.run(&changed, args.jobs);
+    let jellyfin = batch_jellyfin(
+        args.jellyfin,
+        args.jellyfin_url,
+        args.jellyfin_key,
+        args.jellyfin_library,
+    );
+    let (succeeded, failed, refresh) = report_batch(&changed, &outcomes, json, jellyfin);
+    if json {
+        let files = ops::fix_items_json(&batch.items);
+        print_json(&json!({
+            "dry_run": false,
+            "profile": {"id": batch.profile.id, "name": batch.profile.name},
+            "total_files": batch.items.len(),
+            "changed_files": changed.len(),
+            "succeeded": succeeded,
+            "failed": failed,
+            "errors": ops::errors_json(&batch.errors),
+            "files": files,
+            "outcomes": ops::printable(outcomes),
+            "jellyfin": refresh.json(),
+        }))?;
+    } else {
+        print_refresh(&refresh);
+    }
+
+    if failed > 0 {
+        return Err(tr!(
+            "{failed} archivo(s) fallaron durante el remux",
+            "{failed} file(s) failed during the remux"
+        ));
+    }
+    Ok(())
+}
+
+fn confirm_changes(
+    changed: &[FilePlan],
+    yes: bool,
+    jobs: usize,
+    json: bool,
+) -> Result<bool, String> {
+    if changed.is_empty() {
+        return Ok(true);
+    }
+    let question = tr!(
+        "¿Aplicar cambios a {} archivo(s)?",
+        "Apply changes to {} file(s)?",
+        changed.len()
+    );
+    if !yes && !confirm(&question, json)? {
+        return Ok(false);
+    }
+    if !json {
+        println!(
+            "{}",
+            tr!(
+                "Ejecutando {} archivo(s) con {} job(s)...",
+                "Processing {} file(s) with {} job(s)...",
+                changed.len(),
+                jobs.clamp(1, 4)
+            )
+        );
+    }
+    Ok(true)
+}
+
+fn batch_jellyfin(
+    use_saved: bool,
+    url: Option<String>,
+    key: Option<String>,
+    library: Option<String>,
+) -> Option<JellyfinConfig> {
+    let requested = use_saved || url.is_some() || key.is_some() || library.is_some();
+    requested.then(|| {
+        let saved = if use_saved {
+            load_jellyfin_config()
+        } else {
+            JellyfinConfig::default()
+        };
+        with_overrides(saved, url, key, library)
+    })
+}
+
+fn report_batch(
+    changed: &[FilePlan],
+    outcomes: &[RemuxOutcome],
+    json: bool,
+    jellyfin: Option<JellyfinConfig>,
+) -> (usize, usize, Refresh) {
+    let succeeded = outcomes.iter().filter(|o| o.succeeded).count();
+    let failed = outcomes.len() - succeeded;
+    if !json {
+        print_outcomes(changed, outcomes);
+        println!(
+            "{}",
+            tr!(
+                "\nResultado: {succeeded} aplicados correctamente, {failed} con error.",
+                "\nResult: {succeeded} applied, {failed} failed."
+            )
+        );
+    }
+    let refresh = Refresh::after_batch(jellyfin, succeeded);
+    (succeeded, failed, refresh)
+}
+
+fn print_refresh(refresh: &Refresh) {
+    match refresh {
+        Refresh::NotRequested => {}
+        Refresh::Skipped => println!("Jellyfin: {}", Refresh::skipped_text()),
+        Refresh::Sent(Ok(msg)) => println!("Jellyfin: {msg}"),
+        Refresh::Sent(Err(e)) => eprintln!(
+            "{}",
+            tr!(
+                "[aviso] No se pudo refrescar la biblioteca de Jellyfin: {e}",
+                "[warning] Could not refresh the Jellyfin library: {e}"
+            )
+        ),
+    }
+}
+
+fn print_fix_proposals(batch: &ops::FixBatch, dry_run: bool) {
+    let planned = batch
+        .items
+        .iter()
+        .filter(|item| item.proposal.plan.is_some())
+        .count();
+    println!(
+        "{}",
+        tr!(
+            "Perfil: {} — {} archivo(s), {} con plan{}",
+            "Profile: {} — {} file(s), {} with a plan{}",
+            batch.profile.name,
+            batch.items.len(),
+            planned,
+            if dry_run { " [DRY-RUN]" } else { "" }
+        )
+    );
+    for item in &batch.items {
+        let proposal = &item.proposal;
+        println!("\n• {}", item.file_name);
+        println!(
+            "  {}: {} {}",
+            ts!("Antes", "Before"),
+            proposal.before.status.emoji(),
+            proposal.before.status.label()
+        );
+        for reason in &proposal.before.reasons {
+            println!("      {} {}", reason.severity.emoji(), reason.message);
+        }
+        if proposal.steps.is_empty() {
+            println!("  {}", ts!("Sin cambios posibles.", "No possible changes."));
+        } else {
+            println!("  {}:", ts!("Cambios", "Changes"));
+            for step in &proposal.steps {
+                println!("    + {}", step.text);
+            }
+        }
+        println!(
+            "  {}: {} {}",
+            ts!("Después (previsto)", "After (predicted)"),
+            proposal.after.status.emoji(),
+            proposal.after.status.label()
+        );
+        for reason in &proposal.after.reasons {
+            println!("      {} {}", reason.severity.emoji(), reason.message);
+        }
+        if !proposal.limits.is_empty() {
+            println!("  {}:", ts!("Límites", "Limits"));
+            for limit in &proposal.limits {
+                let option = limit
+                    .needs_option
+                    .as_deref()
+                    .map(|name| format!(" ({}{})", ts!("opción: ", "option: "), option_flag(name)))
+                    .unwrap_or_default();
+                println!("    ! {}{option}", limit.text);
+            }
+        }
+        if let Some(plan) = &proposal.plan
+            && plan.target_container.is_some()
+        {
+            println!(
+                "  {}: {}",
+                ts!("Salida", "Output"),
+                plan.output_path().display()
+            );
+        }
+    }
+    warn_unreadable(&batch.errors, false);
+    let with_plan = batch
+        .items
+        .iter()
+        .filter(|item| item.proposal.plan.is_some())
+        .count();
+    let before = CompatCounts::tally(batch.items.iter().map(|item| &item.proposal.before));
+    let after = CompatCounts::tally(batch.items.iter().map(|item| &item.proposal.after));
+    println!(
+        "{}",
+        tr!(
+            "\nResumen: {} archivo(s), {with_plan} con plan. Antes: 🟢 {} 🟡 {} ⚪ {} 🔴 {}. Después (previsto): 🟢 {} 🟡 {} ⚪ {} 🔴 {}.",
+            "\nSummary: {} file(s), {with_plan} with a plan. Before: 🟢 {} 🟡 {} ⚪ {} 🔴 {}. After (predicted): 🟢 {} 🟡 {} ⚪ {} 🔴 {}.",
+            batch.items.len(),
+            before.direct_play,
+            before.direct_stream,
+            before.unknown,
+            before.transcode,
+            after.direct_play,
+            after.direct_stream,
+            after.unknown,
+            after.transcode
+        )
+    );
+}
+
+fn option_flag(name: &str) -> String {
+    match name {
+        "drop_image_subtitles" => "--drop-image-subs".to_string(),
+        other => format!("--{}", other.replace('_', "-")),
+    }
 }
 
 fn print_plans(batch: &ops::Batch, changed: usize, dry_run: bool) {
@@ -1120,6 +1443,108 @@ fn print_outcomes(changed: &[FilePlan], outcomes: &[muxdesk_core::RemuxOutcome])
     }
 }
 
+fn print_sessions(report: &ops::SessionsReport) {
+    println!(
+        "{}",
+        tr!(
+            "Sesiones activas en Jellyfin: {}",
+            "Active Jellyfin sessions: {}",
+            report.sessions.len()
+        )
+    );
+    for item in &report.sessions {
+        let session = &item.session;
+        println!(
+            "\n• {} — {} ({})",
+            session.item_name, session.client, session.device_name
+        );
+        if let Some(series) = &session.series_name {
+            println!("  {}: {series}", ts!("Serie", "Series"));
+        }
+        println!(
+            "  {}: {}",
+            ts!("Método de reproducción", "Play method"),
+            session.play_method
+        );
+        if let Some(path) = &session.server_path {
+            println!("  {}: {path}", ts!("Ruta en servidor", "Server path"));
+        }
+        let mut target = Vec::new();
+        if let Some(container) = &session.target_container {
+            target.push(tr!("contenedor={container}", "container={container}"));
+        }
+        if let Some(video) = &session.target_video_codec {
+            target.push(tr!("vídeo={video}", "video={video}"));
+        }
+        if let Some(audio) = &session.target_audio_codec {
+            target.push(tr!("audio={audio}", "audio={audio}"));
+        }
+        if let Some(bitrate) = session.target_bitrate {
+            target.push(format!("{bitrate} bps"));
+        }
+        if !target.is_empty() {
+            println!("  {}: {}", ts!("Destino", "Target"), target.join(", "));
+        }
+        if !session.transcode_reasons.is_empty() {
+            println!(
+                "  {}:",
+                ts!("Motivos de Jellyfin", "Jellyfin transcode reasons")
+            );
+            for reason in &session.transcode_reasons {
+                let explanation = reason.explanation();
+                if explanation == reason.name {
+                    println!("    - {}", reason.name);
+                } else {
+                    println!("    - {}: {explanation}", reason.name);
+                }
+            }
+        }
+        match &item.local {
+            LocalCheck::Inspected { path, report } => {
+                println!(
+                    "  muxdesk [{}]: {} {}",
+                    report.profile_name,
+                    report.status.emoji(),
+                    report.status.label()
+                );
+                println!("    {}", path.display());
+                for reason in &report.reasons {
+                    println!("    {} {}", reason.severity.emoji(), reason.message);
+                }
+            }
+            LocalCheck::Missing { path } => {
+                println!(
+                    "  muxdesk: {}",
+                    tr!(
+                        "no se encontró el archivo local {}; usa --map RUTA_SERVIDOR=RUTA_LOCAL si Jellyfin está en Docker.",
+                        "local file not found: {}; use --map SERVER_PATH=LOCAL_PATH if Jellyfin runs in Docker.",
+                        path.display()
+                    )
+                );
+            }
+            LocalCheck::NoPath => {
+                println!(
+                    "  muxdesk: {}",
+                    ts!(
+                        "la sesión no indica la ruta del archivo en el servidor.",
+                        "the session does not report a server file path."
+                    )
+                );
+            }
+            LocalCheck::Error { path, error } => {
+                println!(
+                    "  muxdesk: {}",
+                    tr!(
+                        "no se pudo inspeccionar {}: {error}",
+                        "could not inspect {}: {error}",
+                        path.display()
+                    )
+                );
+            }
+        }
+    }
+}
+
 fn print_backups(backups: &[BackupEntry]) {
     for b in backups {
         println!("  {} ({})", b.backup.display(), format_bytes(b.size_bytes));
@@ -1136,8 +1561,11 @@ fn print_backups(backups: &[BackupEntry]) {
 }
 
 fn run_undo(args: UndoArgs, json: bool) -> Result<(), String> {
-    ops::ensure_path_exists(&args.path)?;
     let backups = find_backups(&args.path, !args.no_recursive);
+    // An old name may be gone after a move to MP4; its backup still identifies it.
+    if backups.is_empty() && !args.path.exists() {
+        ops::ensure_path_exists(&args.path)?;
+    }
     if !json {
         if backups.is_empty() {
             println!(
@@ -1187,8 +1615,11 @@ fn run_undo(args: UndoArgs, json: bool) -> Result<(), String> {
 }
 
 fn run_backups(args: BackupsArgs, json: bool) -> Result<(), String> {
-    ops::ensure_path_exists(&args.path)?;
     let backups = find_all_backups(&args.path, !args.no_recursive);
+    // An old name may be gone after a move to MP4; its backup still identifies it.
+    if backups.is_empty() && !args.path.exists() {
+        ops::ensure_path_exists(&args.path)?;
+    }
     if !json {
         if backups.is_empty() {
             println!(

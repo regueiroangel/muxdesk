@@ -81,10 +81,33 @@ pub enum ReasonCategory {
     Subtitle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasonCode {
+    ContainerNotSupported,
+    VideoCodecNotSupported,
+    VideoBitDepthNotSupported,
+    VideoChromaNotSupported,
+    VideoRangeNotSupported,
+    VideoResolutionNotSupported,
+    VideoFramerateNotSupported,
+    BitrateExceedsLimit,
+    VideoDetailsUnknown,
+    NoVideoTrack,
+    AudioCodecNotSupported,
+    AudioChannelsNotSupported,
+    BitmapSubtitleActive,
+    BitmapSubtitleOptional,
+    SubtitleCodecNotSupported,
+    StyledSubtitleActive,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompatReason {
     pub severity: CompatStatus,
     pub category: ReasonCategory,
+    pub code: ReasonCode,
+    pub stream_index: Option<u32>,
     pub message: String,
 }
 
@@ -96,11 +119,19 @@ pub struct DirectPlayReport {
     pub reasons: Vec<CompatReason>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoCodecLimit {
     pub max_bit_depth: u8,
     #[serde(default = "all_chroma_formats")]
     pub chroma_formats: Vec<ChromaFormat>,
+    #[serde(default)]
+    pub max_width: Option<u32>,
+    #[serde(default)]
+    pub max_height: Option<u32>,
+    #[serde(default)]
+    pub max_fps: Option<f32>,
+    #[serde(default)]
+    pub max_bitrate_kbps: Option<u32>,
 }
 
 fn all_chroma_formats() -> Vec<ChromaFormat> {
@@ -113,6 +144,14 @@ fn all_chroma_formats() -> Vec<ChromaFormat> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSource {
+    pub field: String,
+    pub url: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DirectPlayProfile {
     pub id: String,
     pub name: String,
@@ -131,6 +170,15 @@ pub struct DirectPlayProfile {
     pub subtitle_codecs: Vec<String>,
     #[serde(default = "default_true")]
     pub bitmap_subtitle_forces_transcode: bool,
+    /// A default ASS/SSA track the profile does not list is burned into the
+    /// video, because the player cannot draw it and it cannot be converted.
+    /// Off by default so old custom profiles keep their verdict.
+    #[serde(default)]
+    pub styled_subtitle_forces_transcode: bool,
+    #[serde(default)]
+    pub max_bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub sources: Vec<ProfileSource>,
 }
 
 fn default_true() -> bool {
@@ -192,6 +240,10 @@ fn codec_limit(max_bit_depth: u8, chroma_formats: Vec<ChromaFormat>) -> VideoCod
     VideoCodecLimit {
         max_bit_depth,
         chroma_formats,
+        max_width: None,
+        max_height: None,
+        max_fps: None,
+        max_bitrate_kbps: None,
     }
 }
 
@@ -221,6 +273,9 @@ pub fn builtin_profiles() -> Vec<DirectPlayProfile> {
             max_audio_channels: 2,
             subtitle_codecs: svec(&["webvtt", "subrip", "ass", "ssa"]),
             bitmap_subtitle_forces_transcode: true,
+            styled_subtitle_forces_transcode: false,
+            max_bitrate_kbps: None,
+            sources: Vec::new(),
         },
         DirectPlayProfile {
             id: "iphone_safari".to_string(),
@@ -235,6 +290,9 @@ pub fn builtin_profiles() -> Vec<DirectPlayProfile> {
             max_audio_channels: 6,
             subtitle_codecs: svec(&["mov_text", "webvtt", "subrip"]),
             bitmap_subtitle_forces_transcode: true,
+            styled_subtitle_forces_transcode: false,
+            max_bitrate_kbps: None,
+            sources: Vec::new(),
         },
         DirectPlayProfile {
             id: "generic_tv".to_string(),
@@ -249,6 +307,9 @@ pub fn builtin_profiles() -> Vec<DirectPlayProfile> {
             max_audio_channels: 6,
             subtitle_codecs: svec(&["subrip", "ass", "ssa", "webvtt", "mov_text"]),
             bitmap_subtitle_forces_transcode: true,
+            styled_subtitle_forces_transcode: false,
+            max_bitrate_kbps: None,
+            sources: Vec::new(),
         },
         DirectPlayProfile {
             id: "vaapi_modest".to_string(),
@@ -263,8 +324,14 @@ pub fn builtin_profiles() -> Vec<DirectPlayProfile> {
             max_audio_channels: 6,
             subtitle_codecs: svec(&["subrip", "ass", "ssa", "webvtt", "mov_text"]),
             bitmap_subtitle_forces_transcode: true,
+            styled_subtitle_forces_transcode: false,
+            max_bitrate_kbps: None,
+            sources: Vec::new(),
         },
     ]
+    .into_iter()
+    .chain(crate::device_profiles::device_profiles())
+    .collect()
 }
 
 pub fn find_profile(profiles: &[DirectPlayProfile], query: &str) -> Option<DirectPlayProfile> {
@@ -299,13 +366,19 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
     let mut reasons = Vec::new();
     let mut status = CompatStatus::DirectPlay;
 
-    let mut bump = |sev: CompatStatus, cat: ReasonCategory, msg: String| {
+    let mut bump = |sev: CompatStatus,
+                    cat: ReasonCategory,
+                    code: ReasonCode,
+                    stream_index: Option<u32>,
+                    msg: String| {
         if sev > status {
             status = sev;
         }
         reasons.push(CompatReason {
             severity: sev,
             category: cat,
+            code,
+            stream_index,
             message: msg,
         });
     };
@@ -315,6 +388,8 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
         bump(
             CompatStatus::DirectStream,
             ReasonCategory::Container,
+            ReasonCode::ContainerNotSupported,
+            None,
             tr!(
                 "El formato {} no se abre directamente. Basta con pasarlo a {}, sin recodificar.",
                 "The {} format does not open directly. Moving it to {} is enough, with no re-encoding.",
@@ -333,6 +408,7 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
         let max_depth = profile.max_video_bit_depth_for(&video.codec);
         let depth_exceeded = video.bit_depth.is_some_and(|bd| bd > max_depth);
         let hdr_blocked = video.hdr && !profile.allow_hdr;
+        let stream_index = Some(video.stream_index);
 
         if !codec_ok {
             let depth_tag = video
@@ -343,6 +419,8 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
             bump(
                 CompatStatus::Transcode,
                 ReasonCategory::Video,
+                ReasonCode::VideoCodecNotSupported,
+                stream_index,
                 tr!(
                     "Este perfil no admite vídeo {}{}. El servidor tendrá que recodificarlo.",
                     "This profile does not support {}{} video. The server will have to re-encode it.",
@@ -362,6 +440,8 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
                 bump(
                     CompatStatus::Unknown,
                     ReasonCategory::Video,
+                    ReasonCode::VideoDetailsUnknown,
+                    stream_index,
                     tr!(
                         "El archivo no declara {1} del vídeo {0}. No se puede asegurar que se reproduzca directamente.",
                         "The file does not declare {1} of the {0} video. Direct playback cannot be guaranteed.",
@@ -376,6 +456,8 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
                 bump(
                     CompatStatus::Transcode,
                     ReasonCategory::Video,
+                    ReasonCode::VideoChromaNotSupported,
+                    stream_index,
                     tr!(
                         "Este perfil no admite vídeo {} con color {}. El servidor tendrá que recodificarlo.",
                         "This profile does not support {} video with {} color. The server will have to re-encode it.",
@@ -389,6 +471,8 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
                 bump(
                     CompatStatus::Transcode,
                     ReasonCategory::Video,
+                    ReasonCode::VideoBitDepthNotSupported,
+                    stream_index,
                     tr!(
                         "El vídeo {} es de {bd} bits y este perfil llega a {max_depth}. El servidor tendrá que recodificarlo.",
                         "The {} video is {bd}-bit and this profile goes up to {max_depth}. The server will have to re-encode it.",
@@ -400,6 +484,8 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
                 bump(
                     CompatStatus::Transcode,
                     ReasonCategory::Video,
+                    ReasonCode::VideoRangeNotSupported,
+                    stream_index,
                     tr!(
                         "Este perfil no admite HDR. El servidor tendrá que recodificar el vídeo {} y adaptar el color.",
                         "This profile does not support HDR. The server will have to re-encode the {} video and tone-map it.",
@@ -407,7 +493,76 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
                     ),
                 );
             }
+            if let Some(limit) = profile.video_codec_limit(&video.codec) {
+                if let (Some(width), Some(height)) = (video.width, video.height) {
+                    let long = width.max(height);
+                    let short = width.min(height);
+                    let (long_limit, short_limit) = match (limit.max_width, limit.max_height) {
+                        (Some(w), Some(h)) => (Some(w.max(h)), Some(w.min(h))),
+                        (Some(one), None) | (None, Some(one)) => (Some(one), None),
+                        (None, None) => (None, None),
+                    };
+                    let exceeds_long = long_limit.is_some_and(|max| long > max);
+                    let exceeds_short = short_limit.is_some_and(|max| short > max);
+                    if exceeds_long || exceeds_short {
+                        let limit_text = match (limit.max_width, limit.max_height) {
+                            (Some(w), Some(h)) => format!("{w}x{h}"),
+                            (Some(w), None) => format!("{w}px"),
+                            (None, Some(h)) => format!("{h}px"),
+                            (None, None) => String::new(),
+                        };
+                        bump(
+                            CompatStatus::Transcode,
+                            ReasonCategory::Video,
+                            ReasonCode::VideoResolutionNotSupported,
+                            stream_index,
+                            tr!(
+                                "El vídeo es de {width}x{height} y este perfil admite hasta {limit_text}. El servidor tendrá que recodificarlo.",
+                                "The video is {width}x{height} and this profile allows up to {limit_text}. The server will have to re-encode it.",
+                            ),
+                        );
+                    }
+                }
+                if let (Some(fps), Some(max_fps)) = (video.fps, limit.max_fps)
+                    && fps - max_fps > 0.5
+                {
+                    bump(
+                        CompatStatus::Transcode,
+                        ReasonCategory::Video,
+                        ReasonCode::VideoFramerateNotSupported,
+                        stream_index,
+                        tr!(
+                            "El vídeo va a {fps:.2} fps y este perfil admite hasta {max_fps:.2} fps. El servidor tendrá que recodificarlo.",
+                            "The video runs at {fps:.2} fps and this profile allows up to {max_fps:.2} fps. The server will have to re-encode it.",
+                        ),
+                    );
+                }
+            }
         }
+    }
+
+    // File-wide average bitrate, using the per-codec limit when set.
+    let bitrate_limit = media
+        .video_tracks
+        .first()
+        .and_then(|video| profile.video_codec_limit(&video.codec))
+        .and_then(|limit| limit.max_bitrate_kbps)
+        .or(profile.max_bitrate_kbps);
+    if let (Some(actual), Some(limit)) = (media.overall_bitrate_kbps(), bitrate_limit)
+        && actual > limit
+    {
+        bump(
+            CompatStatus::Transcode,
+            ReasonCategory::Video,
+            ReasonCode::BitrateExceedsLimit,
+            None,
+            tr!(
+                "La tasa de bits media del archivo es de {:.1} Mbps y este perfil admite hasta {:.1} Mbps. El servidor tendrá que recodificar el vídeo.",
+                "The file's average bitrate is {:.1} Mbps and this profile allows up to {:.1} Mbps. The server will have to re-encode the video.",
+                actual as f64 / 1000.0,
+                limit as f64 / 1000.0
+            ),
+        );
     }
 
     // Damaged or unreadable files have no tracks to judge.
@@ -415,6 +570,8 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
         bump(
             CompatStatus::Unknown,
             ReasonCategory::Video,
+            ReasonCode::NoVideoTrack,
+            None,
             ts!(
                 "No se ha podido leer ninguna pista de vídeo.",
                 "No video track could be read."
@@ -476,7 +633,18 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
                     " Another audio track is compatible."
                 ));
             }
-            bump(CompatStatus::DirectStream, ReasonCategory::Audio, detail);
+            let code = if !codec_ok {
+                ReasonCode::AudioCodecNotSupported
+            } else {
+                ReasonCode::AudioChannelsNotSupported
+            };
+            bump(
+                CompatStatus::DirectStream,
+                ReasonCategory::Audio,
+                code,
+                Some(primary.stream_index),
+                detail,
+            );
         }
     }
 
@@ -491,6 +659,8 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
                 bump(
                     CompatStatus::Transcode,
                     ReasonCategory::Subtitle,
+                    ReasonCode::BitmapSubtitleActive,
+                    Some(sub.stream_index),
                     tr!(
                         "El subtítulo {} ({}) es de imagen. Mostrarlo obliga a recodificar el vídeo.",
                         "The {} subtitle ({}) is an image. Showing it forces the video to be re-encoded.",
@@ -502,6 +672,8 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
                 bump(
                     CompatStatus::DirectStream,
                     ReasonCategory::Subtitle,
+                    ReasonCode::BitmapSubtitleOptional,
+                    Some(sub.stream_index),
                     tr!(
                         "El subtítulo {} ({}) es de imagen. Si lo activas, habrá que recodificar el vídeo.",
                         "The {} subtitle ({}) is an image. If you turn it on, the video will have to be re-encoded.",
@@ -514,16 +686,33 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
             && !profile.supports_subtitle_codec(&sub.codec)
             && sub.flags.default
         {
-            bump(
-                CompatStatus::DirectStream,
-                ReasonCategory::Subtitle,
-                tr!(
-                    "El subtítulo {} ({}) se convertirá a un formato de texto compatible.",
-                    "The {} subtitle ({}) will be converted to a compatible text format.",
-                    sub.codec.to_ascii_uppercase(),
-                    language_name(&sub.language)
-                ),
-            );
+            if profile.styled_subtitle_forces_transcode && is_styled_subtitle_codec(&sub.codec) {
+                bump(
+                    CompatStatus::Transcode,
+                    ReasonCategory::Subtitle,
+                    ReasonCode::StyledSubtitleActive,
+                    Some(sub.stream_index),
+                    tr!(
+                        "El subtítulo {} ({}) tiene estilos y este reproductor no lo dibuja. Mostrarlo obliga a recodificar el vídeo.",
+                        "The {} subtitle ({}) is styled and this player does not draw it. Showing it forces the video to be re-encoded.",
+                        sub.codec.to_ascii_uppercase(),
+                        language_name(&sub.language)
+                    ),
+                );
+            } else {
+                bump(
+                    CompatStatus::DirectStream,
+                    ReasonCategory::Subtitle,
+                    ReasonCode::SubtitleCodecNotSupported,
+                    Some(sub.stream_index),
+                    tr!(
+                        "El subtítulo {} ({}) se convertirá a un formato de texto compatible.",
+                        "The {} subtitle ({}) will be converted to a compatible text format.",
+                        sub.codec.to_ascii_uppercase(),
+                        language_name(&sub.language)
+                    ),
+                );
+            }
         }
     }
 
@@ -533,6 +722,11 @@ pub fn evaluate_directplay(media: &MediaFile, profile: &DirectPlayProfile) -> Di
         status,
         reasons,
     }
+}
+
+/// ASS and SSA carry styles the player either draws itself or the server burns in.
+pub fn is_styled_subtitle_codec(codec: &str) -> bool {
+    codec.eq_ignore_ascii_case("ass") || codec.eq_ignore_ascii_case("ssa")
 }
 
 fn svec(items: &[&str]) -> Vec<String> {

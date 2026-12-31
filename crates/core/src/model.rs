@@ -247,6 +247,16 @@ pub struct MediaFile {
 }
 
 impl MediaFile {
+    /// Average bitrate of the whole file in kbit/s, when its duration is known.
+    pub fn overall_bitrate_kbps(&self) -> Option<u32> {
+        let duration_ms = self.duration_ms?;
+        if duration_ms == 0 {
+            return None;
+        }
+        let kbps = u128::from(self.size_bytes) * 8 / u128::from(duration_ms);
+        Some(u32::try_from(kbps).unwrap_or(u32::MAX))
+    }
+
     pub fn primary_video_summary(&self) -> String {
         self.video_tracks
             .first()

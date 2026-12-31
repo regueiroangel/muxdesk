@@ -25,6 +25,7 @@ pub fn parse_mp4(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<MediaF
     let mut video_tracks = Vec::new();
     let mut audio_tracks = Vec::new();
     let mut subtitle_tracks = Vec::new();
+    let mut chapter_count: Option<u32> = None;
     let mut found_moov = false;
 
     let mut pos = 0u64;
@@ -49,6 +50,7 @@ pub fn parse_mp4(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<MediaF
                 &mut video_tracks,
                 &mut audio_tracks,
                 &mut subtitle_tracks,
+                &mut chapter_count,
             )?;
             break;
         }
@@ -92,7 +94,7 @@ pub fn parse_mp4(path: &Path, size_bytes: u64, mtime_secs: i64) -> Result<MediaF
         subtitle_tracks,
         attachments: Vec::new(),
         external_subtitles: Vec::new(),
-        chapter_count: None,
+        chapter_count,
         attachment_count: None,
         parser_source: ParserSource::NativeMp4,
         parse_warning: None,
@@ -109,10 +111,11 @@ fn parse_moov<R: Read + Seek>(
     video_tracks: &mut Vec<VideoTrack>,
     audio_tracks: &mut Vec<AudioTrack>,
     subtitle_tracks: &mut Vec<SubtitleTrack>,
+    chapter_count: &mut Option<u32>,
 ) -> Result<(), String> {
     let mut pos = start;
     let mut track_index = 0u32;
-    let mut alternate_groups = Vec::new();
+    let mut tracks = Vec::new();
     let mut boxes = 0u32;
     while pos.saturating_add(8) <= end && boxes < 4096 {
         boxes += 1;
@@ -130,19 +133,16 @@ fn parse_moov<R: Read + Seek>(
                 *duration_ms = parse_mvhd(reader, payload_start, box_end)?;
             }
             b"trak" => {
-                alternate_groups.push(parse_trak(
-                    reader,
-                    payload_start,
-                    box_end,
-                    track_index,
-                    video_tracks,
-                    audio_tracks,
-                    subtitle_tracks,
-                )?);
+                tracks.push(parse_trak(reader, payload_start, box_end, track_index)?);
                 track_index += 1;
             }
-            b"udta" => parse_udta(reader, payload_start, box_end, title)?,
+            b"udta" => parse_udta(reader, payload_start, box_end, title, chapter_count)?,
             b"meta" => parse_meta(reader, payload_start, box_end, title)?,
+            b"chpl" => {
+                if let Some(count) = parse_chpl(reader, payload_start, box_end)? {
+                    *chapter_count = Some(count);
+                }
+            }
             _ => {}
         }
 
@@ -150,6 +150,39 @@ fn parse_moov<R: Read + Seek>(
             break;
         }
         pos = box_end;
+    }
+
+    // A text track referenced by another track's `tref/chap` is the chapter track,
+    // not a subtitle, whatever its sample codec says. Collect the chapter track IDs
+    // first because the reference may appear in any track.
+    let mut chapter_ids = Vec::new();
+    for track in &tracks {
+        for id in &track.chapter_refs {
+            if *id != track.track_id && !chapter_ids.contains(id) {
+                chapter_ids.push(*id);
+            }
+        }
+    }
+    let mut alternate_groups = Vec::with_capacity(tracks.len());
+    let mut chapter_track_samples = None;
+    for (index, info) in tracks.into_iter().enumerate() {
+        alternate_groups.push(info.alternate_group);
+        if chapter_ids.contains(&info.track_id) {
+            if chapter_track_samples.is_none() {
+                chapter_track_samples = info.sample_count;
+            }
+            continue;
+        }
+        add_track(
+            info,
+            index as u32,
+            video_tracks,
+            audio_tracks,
+            subtitle_tracks,
+        );
+    }
+    if chapter_count.is_none() {
+        *chapter_count = chapter_track_samples;
     }
     let audio = audio_tracks.iter_mut();
     mark_defaults(
@@ -189,6 +222,7 @@ fn parse_udta<R: Read + Seek>(
     start: u64,
     end: u64,
     title: &mut Option<String>,
+    chapter_count: &mut Option<u32>,
 ) -> Result<(), String> {
     let mut pos = start;
     let mut boxes = 0u32;
@@ -205,6 +239,11 @@ fn parse_udta<R: Read + Seek>(
         match &box_type {
             b"meta" => parse_meta(reader, payload_start, box_end, title)?,
             b"ilst" => parse_ilst(reader, payload_start, box_end, title)?,
+            b"chpl" => {
+                if let Some(count) = parse_chpl(reader, payload_start, box_end)? {
+                    *chapter_count = Some(count);
+                }
+            }
             _ => {}
         }
         if box_end <= pos {
@@ -365,6 +404,10 @@ struct TrakInfo {
     enabled: bool,
     alternate_group: u16,
     forced: bool,
+    commentary: bool,
+    hearing_impaired: bool,
+    visual_impaired: bool,
+    dub: bool,
     handler: [u8; 4],
     handler_name: Option<String>,
     language: Option<String>,
@@ -377,18 +420,16 @@ struct TrakInfo {
     hdr: bool,
     channels: Option<u8>,
     sample_rate: Option<u32>,
+    chapter_refs: Vec<u32>,
+    sample_count: Option<u32>,
 }
 
-/// Adds the track to the list of its kind and returns its alternate group.
 fn parse_trak<R: Read + Seek>(
     reader: &mut R,
     start: u64,
     end: u64,
     track_index: u32,
-    video_tracks: &mut Vec<VideoTrack>,
-    audio_tracks: &mut Vec<AudioTrack>,
-    subtitle_tracks: &mut Vec<SubtitleTrack>,
-) -> Result<u16, String> {
+) -> Result<TrakInfo, String> {
     let mut info = TrakInfo {
         track_id: track_index + 1,
         enabled: true,
@@ -410,7 +451,8 @@ fn parse_trak<R: Read + Seek>(
 
         match &box_type {
             b"tkhd" => parse_tkhd(reader, payload_start, box_end, &mut info)?,
-            b"udta" => info.forced = has_forced_kind(reader, payload_start, box_end)?,
+            b"tref" => parse_chap_tref(reader, payload_start, box_end, &mut info)?,
+            b"udta" => parse_trak_udta(reader, payload_start, box_end, &mut info)?,
             b"mdia" => parse_mdia(reader, payload_start, box_end, &mut info)?,
             _ => {}
         }
@@ -419,7 +461,17 @@ fn parse_trak<R: Read + Seek>(
         }
         pos = box_end;
     }
+    Ok(info)
+}
 
+/// Adds the track to the list of its kind.
+fn add_track(
+    info: TrakInfo,
+    track_index: u32,
+    video_tracks: &mut Vec<VideoTrack>,
+    audio_tracks: &mut Vec<AudioTrack>,
+    subtitle_tracks: &mut Vec<SubtitleTrack>,
+) {
     let language = normalize_language(info.language.as_deref().unwrap_or("und"));
     let title = info.handler_name.filter(|s| {
         let lower = s.to_ascii_lowercase();
@@ -433,6 +485,10 @@ fn parse_trak<R: Read + Seek>(
         // `mark_defaults` refines it once all the tracks are known.
         default: info.enabled,
         forced: info.forced,
+        commentary: info.commentary,
+        hearing_impaired: info.hearing_impaired,
+        visual_impaired: info.visual_impaired,
+        dub: info.dub,
         ..Default::default()
     };
 
@@ -489,12 +545,15 @@ fn parse_trak<R: Read + Seek>(
         }
         _ => {}
     }
-
-    Ok(info.alternate_group)
 }
 
-/// Forced subtitles carry a `kind` box with the DASH role `forced-subtitle`.
-fn has_forced_kind<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Result<bool, String> {
+/// `tref/chap` lists the track IDs that hold the chapters of this movie.
+fn parse_chap_tref<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    info: &mut TrakInfo,
+) -> Result<(), String> {
     let mut pos = start;
     let mut boxes = 0u32;
     while pos.saturating_add(8) <= end && boxes < 64 {
@@ -506,16 +565,18 @@ fn has_forced_kind<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Resu
             break;
         };
         let box_end = pos.saturating_add(box_size).min(end);
-        if &box_type == b"kind" {
-            let len = box_end.saturating_sub(pos + header_len).min(512);
-            let mut payload = vec![0u8; len as usize];
-            reader.read_exact(&mut payload).map_err(|e| e.to_string())?;
-            // Version and flags, then two NUL-terminated strings: scheme and value.
-            let mut parts = payload.get(4..).unwrap_or(&[]).split(|b| *b == 0);
-            if parts.next() == Some(b"urn:mpeg:dash:role:2011")
-                && matches!(parts.next(), Some(b"forced-subtitle" | b"forced_subtitle"))
-            {
-                return Ok(true);
+        let payload_start = pos.saturating_add(header_len);
+        if &box_type == b"chap" {
+            let limit = box_end.min(payload_start.saturating_add(4096));
+            let mut p = payload_start;
+            while p.saturating_add(4) <= limit && info.chapter_refs.len() < 1024 {
+                reader.seek(SeekFrom::Start(p)).map_err(|e| e.to_string())?;
+                let mut id = [0u8; 4];
+                if reader.read_exact(&mut id).is_err() {
+                    break;
+                }
+                info.chapter_refs.push(u32::from_be_bytes(id));
+                p += 4;
             }
         }
         if box_end <= pos {
@@ -523,7 +584,92 @@ fn has_forced_kind<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Resu
         }
         pos = box_end;
     }
-    Ok(false)
+    Ok(())
+}
+
+/// Track-level `udta` carries `kind` boxes with DASH accessibility roles.
+fn parse_trak_udta<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    info: &mut TrakInfo,
+) -> Result<(), String> {
+    let mut pos = start;
+    let mut boxes = 0u32;
+    while pos.saturating_add(8) <= end && boxes < 128 {
+        boxes += 1;
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
+        let Some((box_type, header_len, box_size)) = read_box_header(reader, pos, end)? else {
+            break;
+        };
+        let box_end = pos.saturating_add(box_size).min(end);
+        let payload_start = pos.saturating_add(header_len);
+        if &box_type == b"kind" {
+            parse_kind(reader, payload_start, box_end, info)?;
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    Ok(())
+}
+
+fn parse_kind<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    info: &mut TrakInfo,
+) -> Result<(), String> {
+    let len = end.saturating_sub(start).min(512) as usize;
+    if len < 4 {
+        return Ok(());
+    }
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 512];
+    let payload = &mut buf[..len];
+    reader.read_exact(payload).map_err(|e| e.to_string())?;
+    // Version and flags, then two NUL-terminated strings: scheme and value.
+    let mut parts = payload[4..].split(|b| *b == 0);
+    let scheme = parts.next().unwrap_or(&[]);
+    let value = parts.next().unwrap_or(&[]);
+    if scheme != b"urn:mpeg:dash:role:2011" {
+        return Ok(());
+    }
+    match value {
+        b"forced-subtitle" | b"forced_subtitle" => info.forced = true,
+        b"commentary" => info.commentary = true,
+        b"caption" | b"captions" => info.hearing_impaired = true,
+        b"description" | b"descriptions" => info.visual_impaired = true,
+        b"dub" => info.dub = true,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The `chpl` box repeats the chapter list; trust it only when its size agrees.
+fn parse_chpl<R: Read + Seek>(reader: &mut R, start: u64, end: u64) -> Result<Option<u32>, String> {
+    if end.saturating_sub(start) < 9 {
+        return Ok(None);
+    }
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| e.to_string())?;
+    let mut head = [0u8; 9];
+    reader.read_exact(&mut head).map_err(|e| e.to_string())?;
+    if head[0] > 1 {
+        return Ok(None);
+    }
+    let count = u32::from(head[8]);
+    let needed = 9u64.saturating_add(u64::from(count).saturating_mul(9));
+    if needed > end.saturating_sub(start) {
+        return Ok(None);
+    }
+    Ok(Some(count))
 }
 
 fn parse_tkhd<R: Read + Seek>(
@@ -645,6 +791,7 @@ fn parse_container<R: Read + Seek>(
         match &box_type {
             b"stbl" => parse_container(reader, payload_start, box_end, info, depth + 1)?,
             b"stsd" => parse_stsd(reader, payload_start, box_end, info)?,
+            b"stsz" => parse_stsz(reader, payload_start, box_end, info)?,
             _ => {}
         }
         if box_end <= pos {
@@ -830,17 +977,59 @@ fn parse_stsd<R: Read + Seek>(
         b"soun" if entry_end.saturating_sub(payload_start) >= 28 => {
             // AudioSampleEntry: 6B reserved + 2B data_ref_idx + 8B reserved + 2B channels + 2B sampleSize + 4B predef + 4B sampleRate (16.16 fixed)
             reader
-                .seek(SeekFrom::Start(payload_start + 16))
+                .seek(SeekFrom::Start(payload_start))
                 .map_err(|e| e.to_string())?;
-            let mut buf = [0u8; 12];
+            let mut buf = [0u8; 28];
             reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
-            let ch = u16::from_be_bytes([buf[0], buf[1]]);
-            let sr = u16::from_be_bytes([buf[8], buf[9]]);
+            let version = u16::from_be_bytes([buf[8], buf[9]]);
+            let ch = u16::from_be_bytes([buf[16], buf[17]]);
+            let sr = u16::from_be_bytes([buf[24], buf[25]]);
             if ch > 0 && ch <= 32 {
                 info.channels = Some(ch as u8);
             }
             if sr > 0 {
                 info.sample_rate = Some(u32::from(sr));
+            }
+
+            // `mp4a` is AAC only when its `esds` says so; it also carries MP3 and DTS.
+            let child_offset = match version {
+                0 => Some(28u64),
+                1 => Some(44u64),
+                _ => None,
+            };
+            if &fourcc == b"mp4a"
+                && let Some(offset) = child_offset
+                && entry_end.saturating_sub(payload_start) >= offset
+            {
+                let mut cpos = payload_start + offset;
+                let mut children = 0u32;
+                while cpos.saturating_add(8) <= entry_end && children < 128 {
+                    children += 1;
+                    reader
+                        .seek(SeekFrom::Start(cpos))
+                        .map_err(|e| e.to_string())?;
+                    let Some((ctype, chdr, csize)) = read_box_header(reader, cpos, entry_end)?
+                    else {
+                        break;
+                    };
+                    let cend = cpos.saturating_add(csize).min(entry_end);
+                    let cpayload = cpos.saturating_add(chdr);
+                    if &ctype == b"esds" {
+                        let len = cend.saturating_sub(cpayload).min(4096) as usize;
+                        let mut data = vec![0u8; len];
+                        if reader.read_exact(&mut data).is_ok()
+                            && let Some(object_type) = parse_esds_audio_object_type(&data)
+                            && let Some(codec) = mp4a_codec_for_object_type(object_type)
+                        {
+                            info.codec = codec.to_string();
+                        }
+                        break;
+                    }
+                    if cend <= cpos {
+                        break;
+                    }
+                    cpos = cend;
+                }
             }
         }
         _ => {}
@@ -852,6 +1041,109 @@ fn parse_stsd<R: Read + Seek>(
     }
 
     Ok(())
+}
+
+/// Sample count of a track; the chapter track holds one sample per chapter.
+fn parse_stsz<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    info: &mut TrakInfo,
+) -> Result<(), String> {
+    if end.saturating_sub(start) < 12 {
+        return Ok(());
+    }
+    reader
+        .seek(SeekFrom::Start(start + 8))
+        .map_err(|e| e.to_string())?;
+    let mut count = [0u8; 4];
+    reader.read_exact(&mut count).map_err(|e| e.to_string())?;
+    info.sample_count = Some(u32::from_be_bytes(count));
+    Ok(())
+}
+
+/// Reads the objectTypeIndication from the DecoderConfigDescriptor inside `esds`.
+fn parse_esds_audio_object_type(data: &[u8]) -> Option<u8> {
+    if data.len() <= 4 {
+        return None;
+    }
+    let payload = &data[4..];
+    let (tag, body_start, body_end) = read_descriptor(payload, 0)?;
+    match tag {
+        0x03 => {
+            let body = &payload[body_start..body_end];
+            if body.len() < 3 {
+                return None;
+            }
+            let flags = body[2];
+            let mut pos = 3usize;
+            if flags & 0x80 != 0 {
+                pos = pos.checked_add(2)?;
+            }
+            if flags & 0x40 != 0 {
+                let len = usize::from(*body.get(pos)?);
+                pos = pos.checked_add(1)?.checked_add(len)?;
+            }
+            if flags & 0x20 != 0 {
+                pos = pos.checked_add(2)?;
+            }
+            if pos > body.len() {
+                return None;
+            }
+            while pos < body.len() {
+                let (inner_tag, inner_start, inner_end) = read_descriptor(body, pos)?;
+                if inner_tag == 0x04 {
+                    return if inner_start < inner_end {
+                        Some(body[inner_start])
+                    } else {
+                        None
+                    };
+                }
+                if inner_end <= pos {
+                    return None;
+                }
+                pos = inner_end;
+            }
+            None
+        }
+        0x04 => {
+            if body_start < body_end {
+                Some(payload[body_start])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn read_descriptor(data: &[u8], pos: usize) -> Option<(u8, usize, usize)> {
+    let tag = *data.get(pos)?;
+    let mut p = pos + 1;
+    let mut len = 0usize;
+    for _ in 0..4 {
+        let byte = *data.get(p)?;
+        p += 1;
+        len = len
+            .checked_mul(128)?
+            .checked_add(usize::from(byte & 0x7f))?;
+        if byte & 0x80 == 0 {
+            let end = p.checked_add(len)?;
+            return (end <= data.len()).then_some((tag, p, end));
+        }
+    }
+    None
+}
+
+fn mp4a_codec_for_object_type(object_type: u8) -> Option<&'static str> {
+    match object_type {
+        0x40 | 0x66 | 0x67 | 0x68 => Some("aac"),
+        0x69 | 0x6b => Some("mp3"),
+        0xa5 => Some("ac3"),
+        0xa6 => Some("eac3"),
+        0xa9 => Some("dts"),
+        _ => None,
+    }
 }
 
 fn normalize_mp4_fourcc(fourcc: &[u8; 4]) -> String {

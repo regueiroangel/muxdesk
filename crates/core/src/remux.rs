@@ -1,11 +1,15 @@
 use crate::cache::MetadataCache;
+use crate::fsutil::converted_output;
 use crate::model::ContainerKind;
 use crate::parser::inspect_media_file;
-use crate::rules::FilePlan;
-use crate::tools::ToolAvailability;
+use crate::rules::{
+    FilePlan, MP4_TAGS, Probe, has_disposition, mp4_blockers, refuse_if_blocked, side_data, tag,
+};
+use crate::tools::{ToolAvailability, ToolInfo};
 use crate::{tr, ts};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -77,6 +81,53 @@ pub fn select_engine(
     tools: &ToolAvailability,
     override_engine: Option<RemuxEngine>,
 ) -> Result<RemuxEngine, String> {
+    if let Some(target) = &plan.target_container {
+        if *target != ContainerKind::Mp4 {
+            return Err(tr!(
+                "No se puede cambiar el contenedor a {target}; solo a MP4.",
+                "The container cannot be changed to {target}; only to MP4."
+            ));
+        }
+        if matches!(override_engine, Some(RemuxEngine::Mkvmerge)) {
+            return Err(ts!(
+                "mkvmerge no puede escribir MP4; usa ffmpeg.",
+                "mkvmerge cannot write MP4; use ffmpeg."
+            )
+            .to_string());
+        }
+        if !tools.ffmpeg.available || !tools.ffprobe.available {
+            return Err(ts!(
+                "Para pasar a MP4 hacen falta ffmpeg y ffprobe.",
+                "Moving to MP4 needs ffmpeg and ffprobe."
+            )
+            .to_string());
+        }
+        return Ok(RemuxEngine::Ffmpeg);
+    }
+    if !plan.audio_to_add.is_empty() {
+        if plan.container == ContainerKind::WebM {
+            return Err(ts!(
+                "WebM no admite audio AAC ni AC3.",
+                "WebM cannot hold AAC or AC3 audio."
+            )
+            .to_string());
+        }
+        if matches!(override_engine, Some(RemuxEngine::Mkvmerge)) {
+            return Err(ts!(
+                "mkvmerge no puede añadir una pista de audio convertida; usa ffmpeg.",
+                "mkvmerge cannot add a converted audio track; use ffmpeg."
+            )
+            .to_string());
+        }
+        if !tools.ffmpeg.available {
+            return Err(ts!(
+                "Para añadir una pista de audio convertida hace falta ffmpeg.",
+                "Adding a converted audio track needs ffmpeg."
+            )
+            .to_string());
+        }
+        return Ok(RemuxEngine::Ffmpeg);
+    }
     if let Some(eng) = override_engine {
         match eng {
             RemuxEngine::Mkvmerge if tools.mkvmerge.available => return Ok(RemuxEngine::Mkvmerge),
@@ -164,6 +215,12 @@ fn ffmpeg_args(plan: &FilePlan, temp_output: &Path) -> Vec<OsString> {
         args.push(format!("0:a:{}", a.orig_stream_index).into());
     }
 
+    // Map newly converted audio tracks after the kept audio tracks
+    for conv in &plan.audio_to_add {
+        args.push("-map".into());
+        args.push(format!("0:a:{}", conv.source_stream_index).into());
+    }
+
     // Map kept internal subtitles in desired order
     let kept_subs = plan.kept_subtitles_ordered();
     for s in &kept_subs {
@@ -178,7 +235,8 @@ fn ffmpeg_args(plan: &FilePlan, temp_output: &Path) -> Vec<OsString> {
     }
 
     // Keep fonts/attachments for MKV containers
-    if plan.container == ContainerKind::Mkv {
+    let to_mp4 = plan.target_container.is_some();
+    if *plan.output_container() == ContainerKind::Mkv {
         args.push("-map".into());
         args.push("0:t?".into());
     }
@@ -188,13 +246,43 @@ fn ffmpeg_args(plan: &FilePlan, temp_output: &Path) -> Vec<OsString> {
     args.push("copy".into());
 
     // MP4/MOV/M4V containers require mov_text for text subtitles when attaching .srt/.ass
-    let is_mp4_family = matches!(
-        plan.container,
-        ContainerKind::Mp4 | ContainerKind::M4v | ContainerKind::Mov
-    );
-    if is_mp4_family && !plan.external_subs_to_add.is_empty() {
+    let is_mp4_family = is_mp4_family(plan.output_container());
+    if is_mp4_family && (to_mp4 || !plan.external_subs_to_add.is_empty()) {
         args.push("-c:s".into());
         args.push("mov_text".into());
+    }
+    if to_mp4 {
+        // A subtitle line that cannot be converted is an error, not something to skip.
+        args.push("-xerror".into());
+        // Named explicitly, ffmpeg also keeps the creation date.
+        args.push("-map_metadata".into());
+        args.push("0".into());
+        // Apple devices only play HEVC in MP4 with this tag.
+        for (out_idx, v) in plan.video_ops.iter().enumerate() {
+            if v.codec == "hevc" {
+                args.push(match plan.video_ops.len() {
+                    1 => "-tag:v".into(),
+                    _ => format!("-tag:v:{out_idx}").into(),
+                });
+                args.push("hvc1".into());
+            }
+        }
+        // Many programs show the handler name of an MP4 track as its title.
+        for (spec, title) in expected_titles(plan) {
+            args.push(format!("-metadata:s:{spec}").into());
+            args.push(format!("handler_name={title}").into());
+        }
+    }
+
+    // Encode only the newly added audio tracks; everything else stays copied.
+    for (i, conv) in plan.audio_to_add.iter().enumerate() {
+        let out_idx = kept_audio.len() + i;
+        args.push(format!("-c:a:{out_idx}").into());
+        args.push(conv.target.as_str().into());
+        args.push(format!("-b:a:{out_idx}").into());
+        args.push(format!("{}k", conv.bitrate_kbps).into());
+        args.push(format!("-ac:a:{out_idx}").into());
+        args.push(conv.channels.to_string().into());
     }
 
     // Apply video dispositions on OUTPUT stream indices
@@ -213,6 +301,20 @@ fn ffmpeg_args(plan: &FilePlan, temp_output: &Path) -> Vec<OsString> {
         }
         args.push(format!("-disposition:a:{out_idx}").into());
         args.push(ffmpeg_track_disposition(a.new_default, a.new_forced, a).into());
+    }
+
+    // Apply metadata & dispositions to the newly added audio tracks
+    let audio_add_offset = kept_audio.len();
+    for (i, conv) in plan.audio_to_add.iter().enumerate() {
+        let out_idx = audio_add_offset + i;
+        args.push(format!("-metadata:s:a:{out_idx}").into());
+        args.push(format!("language={}", conv.language).into());
+        if let Some(title) = &conv.title {
+            args.push(format!("-metadata:s:a:{out_idx}").into());
+            args.push(format!("title={title}").into());
+        }
+        args.push(format!("-disposition:a:{out_idx}").into());
+        args.push(ffmpeg_disposition(conv.default, false).into());
     }
 
     // Apply internal subtitle metadata & dispositions on OUTPUT stream indices
@@ -248,6 +350,33 @@ fn ffmpeg_args(plan: &FilePlan, temp_output: &Path) -> Vec<OsString> {
 
     args.push(temp_output.into());
     args
+}
+
+fn is_mp4_family(container: &ContainerKind) -> bool {
+    matches!(
+        container,
+        ContainerKind::Mp4 | ContainerKind::M4v | ContainerKind::Mov
+    )
+}
+
+/// Output stream (`a:0`) and title of every track that has one.
+fn expected_titles(plan: &FilePlan) -> Vec<(String, &str)> {
+    let video = plan.video_ops.iter().map(|t| &t.new_title);
+    let audio = plan.kept_audio_ordered().into_iter().map(|t| &t.new_title);
+    let audio = audio.chain(plan.audio_to_add.iter().map(|t| &t.title));
+    let subs = plan
+        .kept_subtitles_ordered()
+        .into_iter()
+        .map(|t| &t.new_title);
+    let subs = subs.chain(plan.external_subs_to_add.iter().map(|t| &t.title));
+    let mut titles: Vec<(String, &Option<String>)> = Vec::new();
+    titles.extend(video.enumerate().map(|(i, t)| (format!("v:{i}"), t)));
+    titles.extend(audio.enumerate().map(|(i, t)| (format!("a:{i}"), t)));
+    titles.extend(subs.enumerate().map(|(i, t)| (format!("s:{i}"), t)));
+    titles
+        .into_iter()
+        .filter_map(|(spec, title)| Some((spec, title.as_deref().filter(|t| !t.is_empty())?)))
+        .collect()
 }
 
 fn ffmpeg_track_disposition(
@@ -323,6 +452,14 @@ fn lossy_args(args: &[OsString]) -> Vec<String> {
 }
 
 fn mkvmerge_args(plan: &FilePlan, temp_output: &Path) -> Vec<OsString> {
+    if !plan.audio_to_add.is_empty() {
+        // mkvmerge cannot encode audio. `select_engine` never picks it for this plan;
+        // fail loudly here too instead of silently dropping the requested track.
+        return vec!["--muxdesk-add-audio-requires-ffmpeg".into()];
+    }
+    if plan.target_container.is_some() {
+        return vec!["--muxdesk-mp4-requires-ffmpeg".into()];
+    }
     let mut args: Vec<OsString> = vec!["--gui-mode".into(), "-o".into(), temp_output.into()];
 
     let kept_audio = plan.kept_audio_ordered();
@@ -422,6 +559,9 @@ fn mkvmerge_args(plan: &FilePlan, temp_output: &Path) -> Vec<OsString> {
 /// 3. Validates the output file exists, is non-empty, and parses with valid expected tracks.
 /// 4. Atomically replaces the original (preserving `.bak` if `keep_backup` is true).
 /// 5. Never destroys the original if anything fails or is cancelled.
+///
+/// With `target_container` the result is `FilePlan::output_path`, which must not exist,
+/// and the original goes to its `.bak`.
 pub fn execute_plan(
     plan: &FilePlan,
     tools: &ToolAvailability,
@@ -461,7 +601,7 @@ pub fn execute_plan(
         };
     }
 
-    if let Err(err) = verify_source_matches_plan(plan) {
+    if let Err(err) = verify_source_matches_plan(plan).and_then(|()| check_mp4_plan(plan)) {
         return RemuxOutcome {
             source_path: plan.source_path.clone(),
             engine,
@@ -475,7 +615,7 @@ pub fn execute_plan(
         };
     }
 
-    let temp_output = build_temp_path(&plan.source_path);
+    let temp_output = build_temp_path(&plan.output_path());
     let (bin_path, args) = match engine {
         RemuxEngine::Mkvmerge => (
             tools
@@ -524,7 +664,8 @@ pub fn execute_plan(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let required_space = estimated_temp_space(plan.source_size_bytes);
+    let required_space = estimated_temp_space(plan.source_size_bytes)
+        .saturating_add(estimated_added_audio_bytes(plan));
     if let Err(space_err) = ensure_sufficient_free_space(temp_dir, required_space) {
         return RemuxOutcome {
             source_path: plan.source_path.clone(),
@@ -746,9 +887,7 @@ pub fn execute_plan(
         });
     }
 
-    if let Err(validation_err) =
-        validate_remuxed_output(&temp_output, plan, tools.ffprobe.available)
-    {
+    if let Err(validation_err) = validate_remuxed_output(&temp_output, plan, &tools.ffprobe) {
         let _ = fs::remove_file(&temp_output);
         return RemuxOutcome {
             source_path: plan.source_path.clone(),
@@ -783,11 +922,17 @@ pub fn execute_plan(
     }
 
     // Safe atomic replacement on the same filesystem
-    let backup_path = match crate::fsutil::safe_replace_file(
-        &plan.source_path,
-        &temp_output,
-        options.keep_backup,
-    ) {
+    let replaced = if plan.target_container.is_some() {
+        crate::fsutil::install_converted_file(
+            &plan.source_path,
+            &temp_output,
+            &plan.output_path(),
+            options.keep_backup,
+        )
+    } else {
+        crate::fsutil::safe_replace_file(&plan.source_path, &temp_output, options.keep_backup)
+    };
+    let backup_path = match replaced {
         Ok(bp) => bp,
         Err(replace_err) => {
             let _ = fs::remove_file(&temp_output);
@@ -833,10 +978,29 @@ pub fn execute_plan(
     }
 }
 
+/// A plan may have changed, or come from a file, since its move to MP4 was approved.
+fn check_mp4_plan(plan: &FilePlan) -> Result<(), String> {
+    if plan.target_container.is_none() {
+        return Ok(());
+    }
+    let media = inspect_media_file(&plan.source_path, true)?;
+    refuse_if_blocked(&mp4_blockers(plan, &media))
+}
+
 pub(crate) fn estimated_temp_space(source_bytes: u64) -> u64 {
     source_bytes
         .saturating_add(source_bytes / 20)
         .saturating_add(1_048_576)
+}
+
+/// Extra temporary space needed by the newly encoded audio tracks (bitrate * duration).
+fn estimated_added_audio_bytes(plan: &FilePlan) -> u64 {
+    let duration_ms = plan.duration_ms.unwrap_or(0);
+    plan.audio_to_add.iter().fold(0u64, |total, conv| {
+        let bits = u64::from(conv.bitrate_kbps).saturating_mul(duration_ms);
+        let bytes = bits.saturating_add(7) / 8;
+        total.saturating_add(bytes)
+    })
 }
 
 pub(crate) fn ensure_sufficient_free_space(
@@ -993,11 +1157,14 @@ pub fn execute_batch_plans(
         outcome
     };
 
-    let outcomes: Vec<RemuxOutcome> =
-        match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
-            Ok(pool) => pool.install(|| plans.par_iter().enumerate().map(run_one).collect()),
-            Err(_) => plans.iter().enumerate().map(run_one).collect(),
-        };
+    let outcomes: Vec<RemuxOutcome> = match rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .start_handler(crate::i18n::speak_as_caller())
+        .build()
+    {
+        Ok(pool) => pool.install(|| plans.par_iter().enumerate().map(run_one).collect()),
+        Err(_) => plans.iter().enumerate().map(run_one).collect(),
+    };
 
     if let Some(db) = cache {
         for outcome in &outcomes {
@@ -1013,7 +1180,7 @@ pub fn execute_batch_plans(
 fn validate_remuxed_output(
     temp_output: &Path,
     plan: &FilePlan,
-    allow_ffprobe_fallback: bool,
+    ffprobe: &ToolInfo,
 ) -> Result<(), String> {
     let meta = fs::metadata(temp_output).map_err(|e| {
         tr!(
@@ -1028,13 +1195,181 @@ fn validate_remuxed_output(
         )
         .to_string());
     }
-    let inspected = inspect_media_file(temp_output, allow_ffprobe_fallback).map_err(|e| {
+    if plan.target_container.is_some() {
+        let ffprobe = ffprobe.path.as_deref().unwrap_or(Path::new("ffprobe"));
+        return validate_mp4_output(temp_output, meta.len(), plan, ffprobe);
+    }
+    let inspected = inspect_media_file(temp_output, ffprobe.available).map_err(|e| {
         tr!(
             "no se pudieron leer las cabeceras del archivo generado: {e}",
             "could not read the headers of the new file: {e}"
         )
     })?;
     validate_media_against_plan(&inspected, plan)
+}
+
+/// Check that the MP4 holds everything the plan keeps, by asking `ffprobe` the same
+/// questions about the source and the result.
+fn validate_mp4_output(
+    temp_output: &Path,
+    size_bytes: u64,
+    plan: &FilePlan,
+    ffprobe: &Path,
+) -> Result<(), String> {
+    let source = Probe::read(ffprobe, &plan.source_path)?;
+    let output = Probe::read(ffprobe, temp_output)?;
+    let is_mp4 = output.format()["format_name"]
+        .as_str()
+        .is_some_and(|names| names.split(',').any(|name| name == "mp4"))
+        && tag(output.format(), "major_brand").is_some_and(|brand| brand.trim() != "qt");
+    if !is_mp4 {
+        return Err(ts!("el resultado no es un MP4", "the result is not an MP4").to_string());
+    }
+
+    // The native parser does not count chapters and takes their track for a subtitle.
+    let mut inspected = crate::parser::probe_with_ffprobe(temp_output, size_bytes, 0)?;
+    inspected.chapter_count = Some(output.chapters().len() as u32);
+    inspected.attachment_count = Some(output.attachment_count() as u32);
+    validate_media_against_plan(&inspected, plan)?;
+
+    let lost = |what: &str, expected: &str, actual: &str| {
+        tr!(
+            "el MP4 no conserva {what} (esperado {expected}, encontrado {actual})",
+            "the MP4 does not keep {what} (expected {expected}, found {actual})"
+        )
+    };
+    // Values the source does not tell are not compared.
+    let same = |from: &Value, to: &Value, spec: &str, fields: &[&str]| {
+        for field in fields {
+            let text = |v: &Value| match &v[*field] {
+                Value::Null => String::new(),
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let (expected, actual) = (text(from), text(to));
+            let unknown = matches!(expected.as_str(), "" | "unknown" | "0:1");
+            if !unknown && expected != actual {
+                return Err(lost(&format!("{field} ({spec})"), &expected, &actual));
+            }
+        }
+        Ok(())
+    };
+
+    let in_video = source.streams("video");
+    let out_video = output.streams("video");
+    let kept_audio = plan.kept_audio_ordered();
+    let kept_subs = plan.kept_subtitles_ordered();
+    let kinds = [
+        ("v", in_video, &out_video, plan.video_ops.iter().collect()),
+        (
+            "a",
+            source.streams("audio"),
+            &output.streams("audio"),
+            kept_audio,
+        ),
+        (
+            "s",
+            source.streams("subtitle"),
+            &output.streams("subtitle"),
+            kept_subs,
+        ),
+    ];
+    for (kind, from_streams, to_streams, tracks) in kinds {
+        for (index, track) in tracks.into_iter().enumerate() {
+            let spec = format!("{kind}:{index}");
+            let (Some(from), Some(to)) = (
+                from_streams.get(track.orig_stream_index as usize),
+                to_streams.get(index),
+            ) else {
+                return Err(lost(&spec, "1", "0"));
+            };
+            match kind {
+                "v" => {
+                    let fields = [
+                        "codec_name",
+                        "width",
+                        "height",
+                        "pix_fmt",
+                        "bits_per_raw_sample",
+                        "sample_aspect_ratio",
+                        // HDR
+                        "color_transfer",
+                        "color_primaries",
+                        "color_space",
+                    ];
+                    same(from, to, &spec, &fields)?;
+                    if from["color_range"] == "pc" {
+                        same(from, to, &spec, &["color_range"])?;
+                    }
+                    let kept = side_data(to);
+                    if let Some(gone) = side_data(from)
+                        .into_iter()
+                        .find(|k| *k != "CPB properties" && !kept.contains(k))
+                    {
+                        return Err(lost(&spec, gone, "-"));
+                    }
+                    if track.codec == "hevc" && to["codec_tag_string"] != "hvc1" {
+                        return Err(lost(&spec, "hvc1", &to["codec_tag_string"].to_string()));
+                    }
+                }
+                "a" => same(from, to, &spec, &["codec_name", "channels", "sample_rate"])?,
+                _ => {}
+            }
+            for (wanted, name) in [
+                (track.commentary, "comment"),
+                (track.hearing_impaired, "hearing_impaired"),
+                (track.visual_impaired, "visual_impaired"),
+                (track.dub, "dub"),
+            ] {
+                if wanted && !has_disposition(to, name) {
+                    return Err(lost(&spec, name, "-"));
+                }
+            }
+        }
+    }
+
+    for (spec, title) in expected_titles(plan) {
+        let (kind, index) = spec.split_once(':').unwrap_or_default();
+        let kind = match kind {
+            "v" => "video",
+            "a" => "audio",
+            _ => "subtitle",
+        };
+        let streams = output.streams(kind);
+        let stream = index.parse().ok().and_then(|i: usize| streams.get(i));
+        // ffmpeg writes the title as `name`; other versions read it back as `title`.
+        let found = ["title", "name", "handler_name"]
+            .iter()
+            .any(|key| stream.is_some_and(|s| tag(s, key) == Some(title)));
+        if !found {
+            return Err(lost(&spec, title, "-"));
+        }
+    }
+
+    // The first chapter of an MP4 always starts at zero.
+    let pairs = source.chapters().into_iter().zip(output.chapters());
+    for (index, ((start, title), (new_start, new_title))) in pairs.enumerate() {
+        if title != new_title || (index > 0 && (start - new_start).abs() > 0.1) {
+            let show = |start: f64, title: &str| format!("{start:.3} {title}");
+            return Err(lost(
+                &tr!("el capítulo {}", "chapter {}", index + 1),
+                &show(start, title),
+                &show(new_start, new_title),
+            ));
+        }
+    }
+    for name in MP4_TAGS {
+        let expected = tag(source.format(), name).map(str::trim);
+        let actual = tag(output.format(), name).map(str::trim);
+        if expected.is_some_and(|text| !text.is_empty()) && expected != actual {
+            return Err(lost(
+                name,
+                expected.unwrap_or_default(),
+                actual.unwrap_or("-"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_media_against_plan(
@@ -1052,11 +1387,11 @@ fn validate_media_against_plan(
             inspected.video_tracks.len()
         ));
     }
-    if inspected.audio_tracks.len() != expected_audio.len() {
+    let expected_audio_count = expected_audio.len() + plan.audio_to_add.len();
+    if inspected.audio_tracks.len() != expected_audio_count {
         return Err(tr!(
-            "recuento de pistas de audio inesperado (esperadas {}, encontradas {})",
-            "unexpected audio track count (expected {}, found {})",
-            expected_audio.len(),
+            "recuento de pistas de audio inesperado (esperadas {expected_audio_count}, encontradas {})",
+            "unexpected audio track count (expected {expected_audio_count}, found {})",
             inspected.audio_tracks.len()
         ));
     }
@@ -1069,10 +1404,7 @@ fn validate_media_against_plan(
         ));
     }
 
-    let is_mp4_family = matches!(
-        plan.container,
-        ContainerKind::Mp4 | ContainerKind::M4v | ContainerKind::Mov
-    );
+    let is_mp4_family = is_mp4_family(plan.output_container());
     // ffmpeg marks the first MP4 track of a kind when none is the default, because a
     // player needs one to start with. That mark is expected, not a mistake.
     let expected_default = |pos: usize, wanted: bool, any_wanted: bool, actual: bool| {
@@ -1083,7 +1415,8 @@ fn validate_media_against_plan(
         }
     };
     let any_video = plan.video_ops.iter().any(|t| t.new_default);
-    let any_audio = expected_audio.iter().any(|t| t.new_default);
+    let any_audio =
+        expected_audio.iter().any(|t| t.new_default) || plan.audio_to_add.iter().any(|t| t.default);
     let any_sub = expected_subs.iter().any(|t| t.new_default)
         || plan.external_subs_to_add.iter().any(|t| t.default);
 
@@ -1127,7 +1460,42 @@ fn validate_media_against_plan(
         )?;
     }
 
-    let force_mov_text = is_mp4_family && !plan.external_subs_to_add.is_empty();
+    let audio_add_offset = expected_audio.len();
+    for (i, conv) in plan.audio_to_add.iter().enumerate() {
+        let pos = audio_add_offset + i;
+        let Some(actual) = inspected.audio_tracks.get(pos) else {
+            return Err(tr!(
+                "falta la pista de audio añadida en la posición {pos}",
+                "added audio track missing at position {pos}"
+            ));
+        };
+        validate_track_fields(
+            "audio",
+            pos,
+            &actual.codec,
+            conv.target.as_str(),
+            &actual.language,
+            &conv.language,
+            actual.flags.default,
+            expected_default(pos, conv.default, any_audio, actual.flags.default),
+            actual.flags.forced,
+            false,
+        )?;
+        if actual.channels != Some(conv.channels) {
+            let found = actual
+                .channels
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| ts!("desconocidos", "unknown").to_string());
+            return Err(tr!(
+                "audio #{pos}: canales inesperados (esperados {}, encontrados {found})",
+                "audio #{pos}: unexpected channels (expected {}, found {found})",
+                conv.channels
+            ));
+        }
+    }
+
+    let force_mov_text =
+        is_mp4_family && (plan.target_container.is_some() || !plan.external_subs_to_add.is_empty());
     for (pos, (actual, expected)) in inspected
         .subtitle_tracks
         .iter()
@@ -1287,6 +1655,7 @@ pub fn rollback_backup(original: &Path, backup: &Path) -> Result<(), String> {
 }
 
 /// A backup made by muxdesk: `name.ext.bak` with its `.rollback-meta` fingerprint.
+/// `original` is the name it goes back to, also when an MP4 has taken its place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupEntry {
     pub original: PathBuf,
@@ -1305,20 +1674,11 @@ fn managed_backup(meta_path: &Path) -> Option<(BackupAge, BackupEntry)> {
         return None;
     }
     let backup = meta_path.with_extension("");
-    let suffix = backup.extension()?;
-    let (number, unnumbered) = if suffix == "bak" {
-        (0, backup.clone())
-    } else {
-        let number = suffix.to_str()?.parse().ok()?;
-        (number, backup.with_extension(""))
-    };
-    if unnumbered.extension()? != "bak" {
-        return None;
-    }
+    let (original, number) = crate::fsutil::split_backup_path(&backup)?;
     let meta = fs::metadata(&backup).ok().filter(|m| m.is_file())?;
     let age = (crate::fsutil::replaced_at(&backup), number);
     let entry = BackupEntry {
-        original: unnumbered.with_extension(""),
+        original,
         backup,
         meta_path: meta_path.to_path_buf(),
         size_bytes: meta.len(),
@@ -1348,7 +1708,11 @@ fn list_backups(target: &Path, recursive: bool) -> Vec<(BackupAge, BackupEntry)>
             .unwrap_or(Path::new("."));
         markers(folder, 1)
             .filter_map(|entry| managed_backup(&target.with_file_name(entry.file_name())))
-            .filter(|(_, entry)| entry.original == target || entry.backup == target)
+            .filter(|(_, entry)| {
+                entry.original == target
+                    || entry.backup == target
+                    || converted_output(&entry.backup).is_some_and(|mp4| mp4 == target)
+            })
             .collect()
     };
     found.sort_by(|(age_a, a), (age_b, b)| (&a.original, age_a).cmp(&(&b.original, age_b)));
@@ -1359,11 +1723,20 @@ fn list_backups(target: &Path, recursive: bool) -> Vec<(BackupAge, BackupEntry)>
 /// that can be put back safely. `target` is a folder, a video or a `.bak` file.
 pub fn find_backups(target: &Path, recursive: bool) -> Vec<BackupEntry> {
     // Sorted from oldest to newest, so the last one of each file stays.
-    list_backups(target, recursive)
+    let newest: BTreeMap<_, _> = list_backups(target, recursive)
         .into_iter()
-        .map(|(_, entry)| (entry.original.clone(), entry))
-        .collect::<BTreeMap<_, _>>()
-        .into_values()
+        .map(|(age, entry)| (entry.original.clone(), (age, entry)))
+        .collect();
+    // movie.mkv became movie.mp4, which was changed later: that change is undone first.
+    let is_covered = |age: &BackupAge, entry: &BackupEntry| {
+        converted_output(&entry.backup)
+            .and_then(|mp4| newest.get(&mp4))
+            .is_some_and(|(newer, _)| newer > age)
+    };
+    newest
+        .values()
+        .filter(|(age, entry)| !is_covered(age, entry))
+        .map(|(_, entry)| entry.clone())
         .collect()
 }
 
@@ -1389,7 +1762,18 @@ pub fn prune_backup(entry: &BackupEntry) -> Result<u64, String> {
             "{shown} is not a muxdesk backup (its .rollback-meta is missing); not deleted"
         ));
     }
-    if !entry.original.exists() {
+    let has_replacement = match converted_output(&entry.backup) {
+        Some(mp4) => mp4.exists(),
+        // An older backup of a video that moved to MP4 later has no file with its name.
+        None => {
+            entry.original.exists()
+                || list_backups(&entry.original, false)
+                    .iter()
+                    .filter_map(|(_, other)| converted_output(&other.backup))
+                    .any(|mp4| mp4.exists())
+        }
+    };
+    if !has_replacement {
         return Err(tr!(
             "{shown} es la única copia que queda porque el original ya no existe; no se borra",
             "{shown} is the only copy left because the original is gone; not deleted"

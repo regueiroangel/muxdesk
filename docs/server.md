@@ -36,6 +36,17 @@ muxdesk check /srv/media --summary
 muxdesk check /srv/media --fail-on-transcode --summary    # exit code 1 if anything would transcode
 ```
 
+## Fix what a device cannot play
+
+`muxdesk fix` builds the plan from the verdict of a profile, without re-encoding the video. It adds a converted audio track (AAC or AC3) and keeps the original, swaps image subtitles for a text one — or removes them with `--drop-image-subs` — and moves MKV/WebM to MP4 when no track is lost. Problems that only go away by re-encoding the video, like the codec, the resolution or the bitrate, it only reports.
+
+```bash
+muxdesk fix /srv/media --profile vaapi_modest --dry-run
+muxdesk fix /srv/media --profile vaapi_modest
+```
+
+The original is only replaced after the new file is checked, and a `.bak` copy is kept. When the fix moves a file to MP4, the new file takes a new name (`movie.mp4`) and the old one is the backup (`movie.mkv.bak`); `muxdesk undo` puts it back.
+
 ## Clean a library
 
 Look at the plan first. Nothing is written with `--dry-run`.
@@ -86,6 +97,15 @@ sudo -u media MUXDESK_CONFIG_DIR=/etc/muxdesk muxdesk jellyfin login http://loca
 Then run the command line with the same variable (the systemd unit below already sets `Environment=MUXDESK_CONFIG_DIR=/etc/muxdesk`). Without it, the key is stored per user in the configuration directory, e.g. `~/.config/muxdesk/jellyfin.toml`.
 
 `muxdesk jellyfin status` shows the saved URL, whether a key is stored and the configured library. It never prints the key.
+
+## See what is playing right now
+
+`muxdesk jellyfin sessions` asks the saved server for the active sessions: the file, the client, why Jellyfin is transcoding it and the verdict muxdesk gives the same file with the profile you choose. It only reads `GET /Sessions` and never writes anything. Jellyfin may see the files at other paths, for example in Docker; tell it where they are on this machine with `--map SERVER_PATH=LOCAL_PATH`, which you can repeat:
+
+```bash
+muxdesk jellyfin sessions --profile vaapi_modest
+muxdesk jellyfin sessions --map /media=/mnt/media
+```
 
 ## Run it every night
 

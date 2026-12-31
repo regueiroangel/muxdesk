@@ -581,6 +581,7 @@ fn run_ffmpeg(
     });
 
     let duration_us = duration_ms.saturating_mul(1000).max(1);
+    let lang = crate::i18n::lang();
     let (stdout_log, status, cancelled) = thread::scope(|scope| {
         let stdout_handle = scope.spawn(move || {
             let mut log = String::new();
@@ -593,11 +594,13 @@ fn run_ffmpeg(
                         if let Some(cb) = on_progress {
                             cb(
                                 frac,
-                                &tr!(
-                                    "Exportando {}%",
-                                    "Exporting {}%",
-                                    (frac * 100.0).round() as u32
-                                ),
+                                &crate::i18n::with_lang(lang, || {
+                                    tr!(
+                                        "Exportando {}%",
+                                        "Exporting {}%",
+                                        (frac * 100.0).round() as u32
+                                    )
+                                }),
                             );
                         }
                     } else if !is_progress_key(&line) {

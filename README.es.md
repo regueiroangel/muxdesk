@@ -22,6 +22,8 @@ Un vídeo da tirones o el procesador del servidor se pone al 100 % porque el tel
 
 - **Limpiar pistas en lote.** Quita pistas, cambia idiomas y marcas, reordena y añade subtítulos externos sin recodificar. Ves una vista previa de cada cambio y, al aplicar, se guarda una copia `.bak` y puedes deshacer.
 
+- **Arreglar lo que el veredicto permita.** `muxdesk fix` convierte el veredicto en un plan: añade una pista de audio que el equipo reproduce (AAC o AC3) junto a la original, cambia los subtítulos de imagen por uno de texto cuando lo hay en el archivo o junto a él, y pasa MKV/WebM a MP4 cuando no se pierde ninguna pista. Lo que obligaría a recodificar el vídeo solo lo avisa.
+
 - **Alinear subtítulos con el audio.** Ajusta el desfase de un subtítulo con la forma de onda: arrastra la franja de subtítulos o usa la auto-alineación. Antes de guardar ves las líneas cercanas y el desplazamiento que se va a aplicar.
 
   ![Panel de forma de onda y subtítulos](assets/screenshots/es/sync.png)
@@ -90,6 +92,18 @@ muxdesk check ~/Vídeos --fail-on-transcode --summary   # código 1 si algo va a
 muxdesk apply ~/Vídeos --drop-image-subs --embed-subs --keep-audio es,en --dry-run
 muxdesk apply ~/Vídeos --drop-image-subs --embed-subs --keep-audio es,en
 
+# Un plan a partir del veredicto de un perfil, arreglando lo que se pueda sin recodificar
+muxdesk fix ~/Vídeos/peli.mkv --profile apple_tv_4k --dry-run
+muxdesk fix ~/Vídeos --profile apple_tv_4k
+
+# Añadir una pista de audio convertida (aac o ac3) junto a la original, en una carpeta entera
+muxdesk apply ~/Vídeos --add-audio aac --dry-run
+muxdesk apply ~/Vídeos --add-audio aac
+
+# Lo que Jellyfin está reproduciendo ahora mismo y por qué lo recodifica
+muxdesk jellyfin sessions
+muxdesk jellyfin sessions --map /media=/mnt/media
+
 # Volver a los originales
 muxdesk undo ~/Vídeos
 
@@ -111,7 +125,7 @@ muxdesk sync ~/Vídeos/sintel.mkv ~/Vídeos/sintel.srt --auto --dry-run
 muxdesk clip ~/Vídeos/sintel.mkv --start 00:00:01 --end 00:00:03 --preset lossless --out ~/Vídeos/clip.mkv
 ```
 
-Todos los comandos aceptan `--json`, así que los scripts y los agentes pueden leer la salida. `muxdesk jellyfin status` muestra la configuración guardada sin enseñar la clave.
+Todos los comandos aceptan `--json`, así que los scripts y los agentes pueden leer la salida. `muxdesk jellyfin status` muestra la configuración guardada sin enseñar la clave, y `muxdesk jellyfin sessions` muestra lo que el servidor está reproduciendo ahora mismo: los motivos de recodificación que da el propio Jellyfin junto al veredicto que muxdesk da al mismo archivo. Si Jellyfin corre en Docker o en otra máquina, `--map RUTA_SERVIDOR=RUTA_LOCAL` le dice dónde está el archivo en tu lado.
 
 ## Agentes de IA y MCP
 
@@ -147,6 +161,7 @@ La línea de comandos es un solo archivo de 2 MB y la aplicación de escritorio 
 - La versión de Windows pasa las pruebas automáticas en Windows, pero la aplicación de escritorio solo se ha usado a mano en Linux (Fedora). No hay versión para macOS.
 - La alineación con `alass` todavía no está probada.
 - Los veredictos de compatibilidad salen de los perfiles, no de consultar el dispositivo real. Si tu televisor o reproductor se comporta distinto, ajusta el perfil.
+- Los perfiles de dispositivo salen de documentos de los fabricantes y de los clientes oficiales de Jellyfin. La fuente de cada valor está en [las notas de los perfiles](docs/dev/device-profiles.md) (en inglés). No se han probado en equipos reales. El límite de bitrate es un máximo que documenta el fabricante y se compara con el bitrate medio del archivo, así que un archivo puede tener picos por encima.
 - Si el problema es el propio vídeo, por ejemplo HEVC de 10 bits en un equipo que no lo admite, muxdesk te lo dice pero no lo convierte. Sí puede quitar o cambiar las pistas de audio y subtítulos que obligan a recodificar.
 - No es un reproductor y no repara archivos dañados. Solo recodifica al exportar un clip con un formato que lo necesite.
 

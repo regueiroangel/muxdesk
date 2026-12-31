@@ -1,0 +1,28 @@
+[package]
+name = "muxdesk-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "muxdesk desktop app: the shared interface over muxdesk-core, in one process"
+publish = false
+
+[dependencies]
+muxdesk-core.workspace = true
+muxdesk-ui.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+fs2 = "0.4"
+# The system parts a desktop window needs on Linux and Windows.
+rune = { workspace = true, features = [
+    "accessibility",
+    "dx12-backend",
+    "native-file-dialog",
+    "tt-hinting",
+    "x11",
+] }
+
+[dev-dependencies]
+rune = { workspace = true, features = ["tooling"] }

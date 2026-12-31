@@ -517,6 +517,8 @@ fn test_dry_run_real_lossless_remux_and_rollback() {
         attach_external_subtitles: true,
         external_subtitle_default_language: "spa".into(),
         keep_backup: true,
+        add_compatible_audio: None,
+        compatible_audio_max_channels: None,
     };
 
     // 1. Verify DRY-RUN diff

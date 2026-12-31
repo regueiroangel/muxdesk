@@ -1,5 +1,12 @@
 Fixes for servers, agents and the desktop app: a hardened command line, safer outputs, and subtitle sync that now survives any encoding.
 
+## Unreleased
+
+- New command `muxdesk fix`: turns the verdict of a device profile into a lossless plan. It adds a compatible audio track (AAC or AC3) next to the original, swaps image subtitles for a text one (`--drop-image-subs` removes them instead) and moves MKV/WebM to MP4 when no track is lost. What would still need the video re-encoded it only reports. After a move to MP4 the file has a new name and the old one stays as the `.bak`; undo restores it.
+- `muxdesk apply --add-audio aac|ac3` adds a converted audio track to a whole folder.
+- `muxdesk jellyfin sessions` lists the active playback sessions, Jellyfin's own transcode reasons next to muxdesk's verdict for the same file, with `--map SERVER_PATH=LOCAL_PATH` for servers that see the files at other paths.
+- Six built-in device profiles, researched from the makers' documents and the official Jellyfin clients: Apple TV 4K, Chromecast with Google TV 4K, Chromecast 3rd Gen, Fire TV Stick 4K Max, LG webOS TV 4K and Samsung Tizen TV 4K. They are not tested on real devices; the sources, the bitrate limits and the open questions are in `docs/dev/device-profiles.md`.
+
 ## Downloads
 
 - **Windows:** `muxdesk-0.1.2-windows-x86_64.zip`. Unzip and open `muxdesk-gui.exe`. It is not signed, so SmartScreen may ask first.

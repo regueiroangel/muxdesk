@@ -1,6 +1,7 @@
 //! Interface language. Every visible text carries its Spanish and English
 //! versions side by side, so the compiler checks both against the same arguments.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -47,9 +48,36 @@ impl Lang {
 const UNSET: u8 = u8::MAX;
 static CURRENT: AtomicU8 = AtomicU8::new(UNSET);
 
+thread_local! {
+    static THREAD: Cell<Option<Lang>> = const { Cell::new(None) };
+}
+
+/// Runs `work` in `lang` on this thread only, so two jobs can speak different
+/// languages at the same time. Worker pools started inside take it along.
+pub fn with_lang<T>(lang: Lang, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Lang>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD.set(self.0);
+        }
+    }
+    let _restore = Restore(THREAD.replace(Some(lang)));
+    work()
+}
+
+/// For the threads of a pool that belongs to one job: they speak as its caller.
+pub(crate) fn speak_as_caller() -> impl Fn(usize) + Send + Sync + 'static {
+    let caller = THREAD.get();
+    move |_| THREAD.set(caller)
+}
+
 /// Current language. The first call resolves `MUXDESK_LANG`, the saved choice and
 /// the system locale, in that order. Anything other than Spanish falls back to English.
+/// Inside [`with_lang`] it is the one given there.
 pub fn lang() -> Lang {
+    if let Some(lang) = THREAD.get() {
+        return lang;
+    }
     match CURRENT.load(Ordering::Relaxed) {
         0 => Lang::En,
         1 => Lang::Es,
@@ -122,6 +150,38 @@ macro_rules! tr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_threads_speak_their_own_language_at_once() {
+        let meet = std::sync::Barrier::new(2);
+        let say = |lang| {
+            with_lang(lang, || {
+                meet.wait();
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .start_handler(speak_as_caller())
+                    .build()
+                    .unwrap();
+                let inside = pool.install(|| ts!("sí", "yes"));
+                meet.wait();
+                (ts!("sí", "yes"), inside)
+            })
+        };
+        std::thread::scope(|scope| {
+            let spanish = scope.spawn(|| say(Lang::Es));
+            let english = scope.spawn(|| say(Lang::En));
+            assert_eq!(spanish.join().unwrap(), ("sí", "sí"));
+            assert_eq!(english.join().unwrap(), ("yes", "yes"));
+        });
+    }
+
+    #[test]
+    fn the_language_of_a_thread_comes_back_after_a_panic() {
+        with_lang(Lang::Es, || {
+            let _ = std::panic::catch_unwind(|| with_lang(Lang::En, || panic!("expected")));
+            assert_eq!(lang(), Lang::Es);
+        });
+    }
 
     #[test]
     fn locales_map_to_a_language() {
