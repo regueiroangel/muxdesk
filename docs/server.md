@@ -10,7 +10,7 @@ sudo install -m 755 muxdesk-cli-0.1.2-linux-x86_64/muxdesk /usr/local/bin/
 muxdesk tools
 ```
 
-`scan` and `check` need nothing else. `apply`, `sync` and `clip` need `ffmpeg`; `apply` also works with `mkvmerge` alone for MKV files.
+`scan` and `check` need nothing else. `apply`, `clip` and `sync` need `ffmpeg` — `sync` only for auto-align or internal subtitles, while shifting an external `.srt` or `.ass` with `--offset-ms` works without it. `apply` also works with `mkvmerge` alone for MKV files.
 
 ## See what your server has to transcode
 
@@ -76,10 +76,11 @@ muxdesk apply /srv/media/tv --drop-image-subs --embed-subs --yes --jellyfin
 
 The URL check before saving uses `curl` for `https://` addresses, so install `curl` if your Jellyfin is behind HTTPS; a plain `http://` on the LAN needs nothing extra.
 
-On a server, set `MUXDESK_CONFIG_DIR` so the saved key lands where the service can read it, not in your home directory:
+On a server, set `MUXDESK_CONFIG_DIR` so the saved key lands where the service can read it, not in your home directory. The service runs as `User=media` and the key file is written with mode `0600`, so create the directory owned by that user (mode `0750` or `0700`) and run the login as the same user:
 
 ```bash
-sudo MUXDESK_CONFIG_DIR=/etc/muxdesk muxdesk jellyfin login http://localhost:8096
+sudo install -d -o media -g media -m 0750 /etc/muxdesk
+sudo -u media MUXDESK_CONFIG_DIR=/etc/muxdesk muxdesk jellyfin login http://localhost:8096
 ```
 
 Then run the command line with the same variable (the systemd unit below already sets `Environment=MUXDESK_CONFIG_DIR=/etc/muxdesk`). Without it, the key is stored per user in the configuration directory, e.g. `~/.config/muxdesk/jellyfin.toml`.
@@ -103,10 +104,10 @@ sudo systemctl enable --now muxdesk-nightly.timer
 The same in cron, if you prefer:
 
 ```cron
-30 4 * * * /usr/local/bin/muxdesk apply /srv/media/tv --rule /etc/muxdesk/rule.toml --yes --jobs 1 --jellyfin >> "$HOME/muxdesk.log" 2>&1
+30 4 * * * MUXDESK_CONFIG_DIR=/etc/muxdesk /usr/local/bin/muxdesk apply /srv/media/tv --rule /etc/muxdesk/rule.toml --yes --jobs 1 --jellyfin >> "$HOME/muxdesk.log" 2>&1
 ```
 
-The exit code is 0 when everything went well and 1 when any file failed. A file that fails stays as it was.
+The exit code is 0 when all planned remuxes succeed and 1 when any remux fails. Unreadable files are reported as warnings and left untouched. A file that fails stays as it was.
 
 ## Use it from an AI agent
 

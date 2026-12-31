@@ -59,7 +59,7 @@ Where the snippet goes:
 
 ## MCP tools and their defaults
 
-The inspection tools (`muxdesk_tools`, `muxdesk_profiles`, `muxdesk_scan`, `muxdesk_check`, `muxdesk_plan`) read without touching the disk. The mutating tools — `muxdesk_apply`, `muxdesk_undo`, `muxdesk_sync` and `muxdesk_backups` with `action: "prune"` — return a dry-run preview unless you pass `confirm: true`. `muxdesk_clip` writes only the `out` file you give it and refuses to overwrite an existing one.
+The inspection tools (`muxdesk_tools`, `muxdesk_profiles`, `muxdesk_scan`, `muxdesk_check`, `muxdesk_plan`) never modify media files. The mutating tools — `muxdesk_apply`, `muxdesk_undo`, `muxdesk_sync` and `muxdesk_backups` with `action: "prune"` — return a dry-run preview unless you pass `confirm: true`. `muxdesk_clip` writes only the `out` file you give it and refuses to overwrite an existing one.
 
 | Tool | Does | Default |
 | --- | --- | --- |
@@ -81,11 +81,11 @@ The inspection tools (`muxdesk_tools`, `muxdesk_profiles`, `muxdesk_scan`, `muxd
 - **No dead ends.** `muxdesk_backups` with `action: "prune"` refuses to delete a `.bak` copy whose original video no longer exists, and never touches backups made by other programs.
 - **No key leaks.** `muxdesk_jellyfin` never sends the saved API key to a `url` different from the saved server, and `action: "refresh"` only works against the saved server.
 - **Confined roots on a server.** Set `MUXDESK_ALLOWED_ROOTS` to restrict where the MCP server may touch files: a colon-separated list of media roots on Linux and macOS, semicolon-separated on Windows (for example `MUXDESK_ALLOWED_ROOTS=/srv/media/tv:/srv/media/movies`). Every path a tool receives must stay inside one of them. Unset, the server works wherever it runs.
-- **Inspection never touches media.** The read-only tools and the `scan`, `check` and `plan` CLI commands never modify media files; they may refresh the local metadata cache in your cache directory, unless you pass `use_cache: false` over MCP or `--no-cache` on the CLI.
+- **Inspection never touches media.** The read-only tools and the `scan` and `check` CLI commands never modify media files; they may refresh the local metadata cache in your cache directory. `muxdesk_scan` with `use_cache: false` and `muxdesk scan --no-cache` bypass that cache.
 
 ## CLI with `--json`, for agents without MCP
 
-All commands accept `--json`, and errors also come out as JSON on stderr. `scan`, `check`, `apply`, `undo` and `backups` accept either a single video file or a directory.
+All commands accept `--json`, and runtime errors are printed as JSON on stderr; invalid CLI arguments still print plain usage text and exit 2. `scan`, `check`, `apply`, `undo` and `backups` accept either a single video file or a directory.
 
 ```bash
 muxdesk tools --json

@@ -10,6 +10,12 @@ members = [
 version = "0.1.2"
 edition = "2024"
 license = "MIT"
+rust-version = "1.99.1"
+repository = "https://github.com/regueiroangel/muxdesk"
+homepage = "https://github.com/regueiroangel/muxdesk"
+readme = "README.md"
+keywords = ["mkv", "mp4", "jellyfin", "ffmpeg", "subtitles"]
+categories = ["multimedia::video", "command-line-utilities"]
 
 [workspace.dependencies]
 muxdesk-core = { path = "crates/core" }

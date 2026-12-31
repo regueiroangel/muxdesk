@@ -3,6 +3,13 @@ name = "muxdesk-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
 description = "Native GPU desktop workshop for lossless video, MKV, audio, and subtitle management"
 
 [[bin]]

@@ -10,7 +10,7 @@ muxdesk reads video headers with its own parsers and tells you which files a dev
 ## Choose an interface
 
 - **MCP, `muxdesk mcp`**: preferred when the agent has MCP. A zero-dependency stdio server, no extra install. For a remote server, point the client at `ssh user@server muxdesk mcp` and run everything over SSH; there, set `MUXDESK_ALLOWED_ROOTS` to confine the agent to the media folders it may touch.
-- **CLI with `--json`**: when there is no MCP client, or for one-off commands. Every subcommand accepts `--json` and prints errors as JSON on stderr. Useful flags for large libraries: on `check`, `--only transcode,direct_stream` and `--summary` to keep the list short; `--limit N` works on `scan` and `check`. `--summary` always covers every file, so it ignores `--only` and `--limit`.
+- **CLI with `--json`**: when there is no MCP client, or for one-off commands. Every subcommand accepts `--json` and prints runtime errors as JSON on stderr; invalid arguments still show plain usage text and exit 2. Useful flags for large libraries: on `check`, `--only transcode,direct_stream` and `--summary` to keep the list short; `--limit N` works on `scan` and `check`. `--summary` always covers every file, so it ignores `--only` and `--limit`.
 
 ## Safe workflow
 

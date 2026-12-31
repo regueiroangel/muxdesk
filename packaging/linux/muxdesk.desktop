@@ -9,5 +9,5 @@ Exec=muxdesk-gui %f
 Icon=muxdesk
 Terminal=false
 Categories=AudioVideo;Video;
-MimeType=inode/directory;
+MimeType=inode/directory;video/x-matroska;video/mp4;video/webm;video/quicktime;video/x-msvideo;
 StartupWMClass=muxdesk

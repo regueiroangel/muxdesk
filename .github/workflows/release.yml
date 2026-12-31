@@ -2,6 +2,7 @@ name: build
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -31,10 +32,11 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --check
       - name: Lint (both platforms)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
   linux:
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
     # Oldest supported image, so the desktop app runs on glibc 2.35 and later.
     runs-on: ubuntu-22.04
     steps:
@@ -60,13 +62,17 @@ jobs:
           mkdir out
           d=muxdesk-$v-linux-x86_64; mkdir $d
           cp target/release/muxdesk-gui target/x86_64-unknown-linux-musl/release/muxdesk $d/
-          cp packaging/linux/* assets/icon/muxdesk.svg assets/icon/muxdesk-512.png README.md README.es.md LICENSE $d/
-          cp docs/agents.md docs/server.md $d/
+          cp packaging/linux/* README.md README.es.md LICENSE $d/
+          mkdir -p $d/docs $d/assets/icon $d/assets/screenshots
+          cp docs/agents.md docs/server.md $d/docs/
+          cp assets/icon/muxdesk.svg assets/icon/muxdesk-512.png $d/assets/icon/
+          cp -r assets/screenshots/. $d/assets/screenshots/
           cp -r rules profiles skills packaging/systemd $d/
           tar czf out/$d.tar.gz $d
           for a in x86_64 aarch64; do
-            d=muxdesk-cli-$v-linux-$a; mkdir $d
-            cp target/$a-unknown-linux-musl/release/muxdesk docs/server.md docs/agents.md LICENSE $d/
+            d=muxdesk-cli-$v-linux-$a; mkdir -p $d/docs
+            cp target/$a-unknown-linux-musl/release/muxdesk LICENSE $d/
+            cp docs/server.md docs/agents.md $d/docs/
             cp -r rules profiles skills packaging/systemd $d/
             tar czf out/$d.tar.gz $d
           done
@@ -76,6 +82,7 @@ jobs:
           path: out/*
 
   windows:
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -90,7 +97,10 @@ jobs:
           target/release/muxdesk.exe profiles
           d=muxdesk-$v-windows-x86_64; mkdir -p out $d
           cp target/release/muxdesk-gui.exe target/release/muxdesk.exe README.md README.es.md LICENSE $d/
-          cp docs/agents.md docs/server.md $d/
+          mkdir -p $d/docs $d/assets/icon $d/assets/screenshots
+          cp docs/agents.md docs/server.md $d/docs/
+          cp assets/icon/muxdesk.svg assets/icon/muxdesk-512.png $d/assets/icon/
+          cp -r assets/screenshots/. $d/assets/screenshots/
           cp -r rules profiles skills $d/
           7z a out/$d.zip $d
       - uses: actions/upload-artifact@v4
@@ -114,5 +124,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          v=$(cargo pkgid -p muxdesk-cli | sed 's/.*[#@]//')
+          if [ "$GITHUB_REF_NAME" != "v$v" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo version v$v" >&2
+            exit 1
+          fi
           (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" out/* --title "muxdesk ${GITHUB_REF_NAME#v}" --notes-file docs/release-notes.md
